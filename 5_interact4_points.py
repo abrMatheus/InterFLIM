@@ -1,0 +1,792 @@
+import torch
+
+import numpy as np
+from src.nnp import NNP, NNPInv
+from appa import appa as appa
+import matplotlib.pyplot as plt
+import os
+from skimage.draw import disk
+
+from src.functs import read_image
+from skimage.color import rgb2lab, gray2rgb
+from src.flim_tools import my_patchify
+
+import pandas as pd
+import time
+
+from matplotlib.widgets import Button
+from dataclasses import dataclass
+import tkinter as tk
+from tkinter.simpledialog import askstring
+
+from sklearn.metrics.pairwise import manhattan_distances, euclidean_distances, cosine_distances
+
+from CONFIG import config
+
+from pyflim import layers
+from skimage.filters import threshold_otsu
+
+
+from scipy.stats import entropy
+
+from sklearn.manifold import TSNE, MDS
+
+from skimage import io, measure
+def filter_component_by_area(saliency, area_range=[2500,10000]):
+    sal = saliency
+    # bin_sal = np.copy(sal)
+    bin_sal = sal
+    sal[bin_sal == 0] = 0
+    
+    sal_components_image = measure.label(bin_sal, background=0, connectivity=2)
+    sal_nb_components = sal_components_image.max()
+    
+    bbs = []
+    for c_ in range(1,sal_nb_components+1):
+        area = len(sal_components_image[sal_components_image == c_])
+        # print("area ", area)
+        
+        if (area < area_range[0] or area > area_range[1]):
+            saliency[sal_components_image == c_] = 0
+
+
+
+@dataclass
+class SelectedPoint:
+    x: float
+    y: float
+    label: str
+
+
+def normalize_patch(in_patches, ref_vec):
+    ret_patches = in_patches.copy()
+    ret_patches = (ret_patches - ref_vec.mean(0))
+    ret_patches /= (ref_vec.std(0) +0.001)
+
+    return ret_patches
+
+def inverse_min_max(in_vec, ref_vec):
+    ret_vec = in_vec.copy()
+    ret_vec = ret_vec*(ref_vec.max(0)-ref_vec.min(0) + 0.001)
+    ret_vec = ret_vec + ref_vec.min(0)
+
+    return ret_vec
+
+def inverse_norm(in_vec, ref_vec):
+    ret_vec = in_vec.copy()
+    ret_vec = (ret_vec) * (ref_vec.std(0) +0.001)
+    ret_vec = ret_vec + ref_vec.mean(0)
+
+    return ret_vec
+
+
+def my_dice(pred, gt):
+    ab = np.count_nonzero(pred*gt)
+    a  = np.count_nonzero(pred)
+    b  = np.count_nonzero(gt)
+    return 2*ab/(a+b)
+
+def read_all_images(imlist, im_folder, gt_folder,use_lab=False):
+
+    start = time.time()
+    all_imgs = None
+    all_limgs = None
+    all_gtimg = None
+    for i, iname in enumerate(imlist):
+        basename = iname.split(".")[0]
+        img = read_image(f"{im_folder}/{basename}.png")
+        gt_i  = np.expand_dims(read_image(f"{gt_folder}/{basename}.png"), axis=0)
+        if img.ndim == 3:
+            lab_img = rgb2lab(img)
+        else:
+            #img = gray2rgb(img)
+            lab_img = np.expand_dims(img.copy(), 2)
+
+
+        img = np.expand_dims(img,0)
+        lab_img = np.expand_dims(lab_img,0)
+
+        if all_imgs is None:
+            all_imgs = img
+            all_limgs = lab_img
+            all_gtimg = gt_i
+        else:
+            all_imgs = np.concatenate((all_imgs, img), axis=0)
+            all_limgs = np.concatenate((all_limgs, lab_img), axis=0)
+
+            all_gtimg = np.concatenate((all_gtimg, gt_i), axis=0)
+
+        # if i >100:
+            # break
+
+    end = time.time()
+    dur = end-start
+    ratio=dur/i
+    print(f"reading {dur:.3f} secs per {i} images {ratio:.3f} s/img")
+    return all_imgs, all_limgs, all_gtimg
+
+
+def get_best_act(all_imgs, all_limgs,imfolder,imlist, centers, mdata, sdata, k_size, n_filter, use_mean=False):
+
+    c_size = centers.shape[1]
+    c_size = int(c_size/(k_size*k_size))
+
+    adjusted_c = centers/sdata
+    bias = np.matmul(mdata.reshape(1,-1),adjusted_c.transpose())[0]
+    # centers.shape, adjusted_c.shape, bias.shape
+
+    u_centers = adjusted_c.reshape(n_filter,k_size,k_size,c_size)
+    u_centers = torch.tensor(u_centers)
+    u_centers = u_centers.permute(0,3,1,2)
+
+    m = torch.nn.Conv2d(in_channels=c_size, out_channels=1, kernel_size=k_size, stride=1, bias=True, padding=0)
+    m.weight = torch.nn.Parameter(u_centers)
+    m.bias = torch.nn.Parameter(-torch.tensor(bias))
+    
+    m = m.cuda()
+
+
+    best_act = None
+    best_act_v = 1000
+    best_i = None
+    best_name = None
+    best_vector= None
+    start = time.time()
+    # for i, iname in enumerate(imlist):
+    for i, sample  in enumerate(zip(all_imgs, all_limgs)):
+        with torch.no_grad():
+            # img_raw = read_image(f"{imfolder}/{iname}.png")
+            # img = rgb2lab(img_raw)
+            img_raw, img = sample
+
+            img_t = torch.tensor(img).unsqueeze(0).permute(0,3,1,2).cuda().double()
+            res = m(img_t)
+            res[res<=0]=0
+
+            p_img = my_patchify(img, patch_shape=[k_size,k_size]).reshape(-1,c_size*k_size*k_size)
+            p_img_n = (p_img-mdata)/(sdata+0.001)
+
+            dists = manhattan_distances(p_img_n, centers)
+
+            max_i = np.argmin(dists)
+            v = dists[max_i, 0]
+            # print(p_img_n.dtype, img.dtype, centers.dtype, mdata.dtype)
+            # print(v, max_i, centers[0,:5], p_img_n[max_i, :5], mdata[:5], sdata[:5], p_img_n.mean(0)[:5])
+            if best_act_v > v:
+                best_act_v = v.item()
+                best_act = res.clone()
+                best_i = img_raw.copy()
+                best_name = imlist[i]
+                best_coord = max_i
+                best_vector = p_img[best_coord]
+            # break
+            # if i>10:
+                # break
+    print(best_act_v)
+    end = time.time()
+    dur = end-start
+    ratio=dur/i
+    print(f"{dur:.3f} secs per {i} images {ratio:.3f} s/img")
+    return best_act.detach().cpu().numpy()[0,0], best_i.copy(), best_name, best_coord, best_vector
+
+
+
+def load_exp_nninv(exp_folder_nnp):
+
+
+    patches     =  np.load(f"{exp_folder_nnp}/patches.npy")
+    labels      =  np.load(f"{exp_folder_nnp}/label.npy")   
+
+    nn_dict     = torch.load(f"{exp_folder_nnp}/nnp.pth")
+
+    nn_inv_dict = torch.load(f"{exp_folder_nnp}/nnpinv.pth")
+
+    appa_dict     = torch.load(f"{exp_folder_nnp}/appa.pth")
+
+    appa_inv_dict = torch.load(f"{exp_folder_nnp}/nnpinv_appa.pth")
+
+
+    return patches, labels, nn_dict, nn_inv_dict, appa_dict, appa_inv_dict
+
+def maybe_resize(x, shape):
+    if x.shape[-2:] != shape[-2:]:
+        x = torch.nn.functional.interpolate(x, size=shape[-2:],
+                        mode="bilinear", align_corners=True)
+    return x
+
+class PointExplorer:
+    def __init__(self, dataset, k_size=3, n_svox=25, split=1, use_appa=True, points=[], mark_norm=False,
+                 use_patches=False):
+        self.dataset = dataset
+        self.k_size  = k_size
+        self.n_svox  = n_svox
+        self.split   = split
+
+        self.points = points
+
+        self.use_appa=use_appa
+
+        self.allimgs = None
+        self.all_limgs = None
+        self.nnp  = None
+        self.inv_model = None
+        self.x_emb_predic = None
+        self.imfolder = None
+        self.imlist = None
+        self.z_patches = None
+
+        self.labels = None
+
+        self.selected_points = []
+        self.kernel_labels = []
+        self.selected_centers = []
+
+        self.torch_img_model = None
+        self.torch_dbm_model = None
+        self.torch_img_dec = None
+        self.dbm_nd = None
+        self.dbm_2d = None
+        
+
+        self.mark_norm=mark_norm
+
+        # self.fig  = plt.figure(figsize=(20,7))
+        # self.fig2 = plt.figure(figsize=(20,7))
+        Npoints = len(self.points)
+        self.fig, self.axs_act = plt.subplots(Npoints, (Npoints+1), figsize=(5*Npoints,5*(Npoints+1)), constrained_layout=True)
+        self.fig.subplots_adjust(wspace=0.05, hspace=0.1)
+        # gs = self.fig.add_gridspec(Npoints,Npoints)
+
+        self.fig2, self.axs2 = plt.subplots(3, Npoints, figsize=(2.5*3,5*Npoints), constrained_layout=True)
+        self.fig2.subplots_adjust(wspace=0.05, hspace=0.1)
+        # gs2 = self.fig2.add_gridspec(3,Npoints)
+        self.axs_dbm  = self.axs2[0]
+        self.axs_maxa = self.axs2[1]
+        self.axs_sepd = self.axs2[2]
+        
+        self.prepare_data()
+
+        if len(self.points)>0:
+            for p_count, p in enumerate(self.points):
+                self.kernel_labels.append(p[2])
+                self.selected_points.append(SelectedPoint(x=p[0], y=p[1], label=p[2]))
+
+                click_nd = self.inv_model.predict(np.array([p[0],p[1]]).reshape(1,2))
+                center   = inverse_min_max(click_nd ,self.z_patches)
+
+                if use_patches:
+                    best_a, best_I, b_name, best_coord, best_vector = get_best_act(self.allimgs, self.all_limgs,self.imfolder, self.imlist, center, self.mdata, self.sdata, self.k_size, 1)
+                    print("patches", b_name,[int(best_coord/best_I.shape[1]), best_coord%best_I.shape[1]])
+                    self.selected_centers.append(best_vector.reshape(1,-1).copy())
+                else:  
+                    self.selected_centers.append(inverse_norm(center, self.patches))
+
+
+
+                self.axs_act[p_count][0].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=1.0)
+
+                for _,p in enumerate(self.selected_points):
+                    self.axs_act[p_count][0].scatter(
+                            p.x, p.y, color="black", s=40, marker="*", #zonder=5
+                    )
+   
+                self.update(p_count)
+
+                self.run_model(p_count)
+
+                self.axs_dbm[p_count].set_xlabel(f"P_dsc:{self.patch_dice:.3f} I_dsc:{self.img_dice:.3f}")
+
+            self.conf_plt()
+            plt.show()
+
+        else:
+            print("No points!")
+            
+                
+    def conf_plt(self):
+
+        for ax_x in self.axs_act:
+            for ax in ax_x:
+                ax.set_box_aspect(1)
+                ax.set_xticks([])
+                ax.set_yticks([])
+
+        for ax_x in self.axs2:
+                    for ax in ax_x:
+                        ax.set_box_aspect(1)
+                        ax.set_xticks([])
+                        ax.set_yticks([])
+
+        for p_count in range(len(self.axs_dbm)):
+            self.axs2[0][p_count].set_title(f"Click {p_count}")
+            self.axs_act[p_count][0].set_ylabel(f"Click {p_count}")
+
+        self.axs_dbm[0].set_ylabel("DBM")
+        self.axs_maxa[0].set_ylabel("max. act.")
+        self.axs_sepd[0].set_ylabel("t-sne l2")
+            
+    
+    def prepare_data(self):
+        exp_folder_nnp = f"exps_nni/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}"
+
+        configd = config[self.dataset]
+
+        split_dir = configd["split_dir"]
+        validation_file = f"{split_dir}/val1.csv"
+        basename_list_val = list(pd.read_csv(validation_file, header=None)[0])
+        basename_list_val = [i.replace('images/', '').replace('.png', '') for i in basename_list_val]
+
+
+        orig_dir = configd["orig_dir"]
+        self.imfolder = f"{orig_dir}"
+        self.imlist = basename_list_val
+        self.gt_folder = configd["label_dir"]
+
+
+        self.allimgs, self.all_limgs, self.gt_imgs = read_all_images(self.imlist, self.imfolder, self.gt_folder)
+
+        self.patches, self.labels, nn_dict, nn_inv_dict, appa_dict, appa_inv_dict = load_exp_nninv(exp_folder_nnp)
+
+        self.patches_l2 = np.load(f"s_patches/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}/not_norm_patches_l2.npy")
+
+        self.mdata = self.patches.mean(0)
+        self.sdata = self.patches.std(0)
+
+        if self.use_appa:
+            self.p_model  = appa.APPA(self.patches.shape[1],2)
+            self.inv_model = NNPInv(2, self.patches.shape[1])
+
+            self.p_model._model.load_state_dict(appa_dict)
+            self.inv_model.load_state_dict(appa_inv_dict)
+        
+        else:
+            # self.p_model = NNP(self.patches.shape[1],2)
+            self.inv_model = NNPInv(2, self.patches.shape[1])
+
+            self.p_model.load_state_dict(nn_dict)
+            self.inv_model.load_state_dict(nn_inv_dict)
+
+        # plot proj
+
+        self.z_patches = normalize_patch(self.patches, self.patches)
+
+        self.x_emb_predic   = self.p_model.predict_no_grad(self.z_patches).detach().numpy()
+
+        # self.ax_proj.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=3, picker=True)
+
+
+        Nmesh = 50
+        incr = 1/Nmesh
+        s_x = np.linspace(0, 1-incr, Nmesh) + incr/2
+        s_y = np.linspace(0, 1-incr, Nmesh) + incr/2
+        # full coordinate arrays
+        xx, yy = np.meshgrid(s_x, s_y)
+        self.dbm_nd = torch.zeros((1,Nmesh, Nmesh, self.z_patches.shape[1]))
+
+        self.mesh_2d = np.concatenate((xx.reshape(Nmesh,Nmesh,1), yy.reshape(Nmesh,Nmesh,1)), axis=2)
+
+        # print(self.mesh_2d)
+        for i in range(0,Nmesh):
+            for j in range(0,Nmesh):
+                x,y = self.mesh_2d[i,j]
+                # print(x,y)
+
+                click_2d = np.array([x,y]).reshape(1,2)
+                click_nd = self.inv_model.predict(click_2d)
+                z_click_nd = inverse_min_max(click_nd ,self.z_patches)
+                # if self.use_patch:
+                z_click_nd = inverse_norm(z_click_nd, self.patches)
+                self.dbm_nd[0,i,j,:] = torch.tensor(z_click_nd[0,:]) #todo: otimizar isso, conversao torch-np-torch
+            # break
+
+        self.dbm_nd = self.dbm_nd.permute(0,3,1,2).float().cuda()
+
+        self.patch_1cycle = self.inv_model.predict(self.x_emb_predic)
+        self.patch_1cycle = inverse_min_max(self.patch_1cycle ,self.z_patches)
+        self.patch_1cycle = inverse_norm(self.patch_1cycle, self.patches)
+
+    
+    def update(self,p_count):
+        print("Update for points:")
+
+        for i, p in enumerate(self.selected_points, start=1):
+            print(
+                f"{i}: x={p.x:.3f}, "
+                f"y={p.y:.3f}, "
+                f"label='{p.label}'"
+            )
+
+        #################################################
+
+        centers_array = np.array(self.selected_centers)[:,0,:]
+
+        if self.mark_norm:
+            if len(self.selected_centers)==1:
+                tmean = np.zeros((1,centers_array.shape[1]))
+                tstd  = np.ones((1,centers_array.shape[1]))
+            else:
+                tmean = centers_array.mean(0).reshape(1,-1)
+                tstd  = centers_array.std(0).reshape(1,-1)
+
+            tmp_center = (centers_array-tmean)/(tstd*tstd+1e-8)
+
+            bias       = np.matmul(tmean, tmp_center.transpose())
+            acts       = np.matmul(self.patches, tmp_center.transpose()) - bias
+
+        else:
+            tmp_center = normalize_patch(centers_array, self.patches)
+            acts = np.matmul(self.z_patches, tmp_center.transpose())
+
+        acts[acts<0]=0
+
+        # update activation map
+        filter_classes = []
+        for i, c in enumerate(self.selected_centers):
+            self.axs_act[p_count, i+1].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=acts[:,i], cmap='magma', alpha=1.0, s=1)
+
+            spec, fclass, mce, act_e  = self.get_filter_spec(self.labels.ravel(),acts[:,i])
+
+            self.axs_act[p_count, i+1].set_title(f"spec {spec:.3f} - {fclass-1} mce:{mce:.2f} ae:{act_e:.2f}")
+
+            filter_classes.append(fclass)
+
+
+        ##### update max activation
+        max_a, max_c = self.get_filters_max_act(acts, filter_classes)
+
+        # self.axs_maxa[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=0.1, s=1.0)
+
+        self.axs_maxa[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=max_c, cmap="tab10", vmin=1, vmax=10, alpha=1.0, s=max_a)
+
+
+        #################################################### creating models
+        f_size     = centers_array.shape[1]
+        Npatches   = self.patches.shape[0]
+        c_size     = self.patches.shape[1]
+        c_size     = int(c_size/(self.k_size*self.k_size))
+        o_size = centers_array.shape[0]
+
+
+        if self.mark_norm:
+            use_mean = tmean
+            use_std  = tstd
+        else:
+            use_mean = self.mdata.reshape(1,-1)
+            use_std  = self.sdata.reshape(1,-1)
+
+        print("use_mean ", use_mean.shape, use_std.shape, centers_array.shape)
+
+        kernels_dbm = (centers_array - use_mean)/(use_std*use_std+1e-8)
+        bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0]
+        kernels_img = kernels_dbm.copy()
+        bias_img    = bias_dbm.copy()
+
+        print("kernels dbm", kernels_dbm.shape, bias_dbm.shape)
+
+        # there is difference for mark_norm?
+        if self.torch_img_model is not None:
+            del self.torch_img_model
+            del self.torch_dbm_model
+            del self.torch_img_dec
+                    
+        self.torch_img_model = torch.nn.Conv2d(in_channels=c_size, out_channels=o_size, kernel_size=self.k_size, stride=1, bias=True, padding=0)
+        self.torch_img_dec = torch.nn.Conv2d(in_channels=o_size, out_channels=1, kernel_size=1, stride=1, bias=False, padding=0)
+        self.torch_dbm_model = torch.nn.Conv2d(in_channels=centers_array.shape[1], out_channels=o_size, kernel_size=1, stride=1, bias=True, padding=0)
+
+
+        kernels_dbm = kernels_dbm.reshape(o_size,1,1,f_size).copy()
+        kernels_dbm = torch.tensor(kernels_dbm).permute(0,3,1,2)
+
+        kernels_img = kernels_img.reshape(o_size,self.k_size,self.k_size,c_size)
+        kernels_img = torch.tensor(kernels_img).permute(0,3,1,2)
+
+
+        self.torch_img_model.weight = torch.nn.Parameter(kernels_img.float())
+        self.torch_img_model.bias = torch.nn.Parameter(-torch.tensor(bias_img).float())
+
+        self.torch_dbm_model.weight = torch.nn.Parameter(kernels_dbm.float())
+        self.torch_dbm_model.bias = torch.nn.Parameter(-torch.tensor(bias_dbm).float())
+
+        labels = []
+        for l in self.kernel_labels:
+            # l = self.markers[i][2]
+            if l>0:
+                l= 1
+            else:
+                l=-1
+            labels.append(l)
+        dec_weights = torch.nn.Parameter(torch.tensor(labels).reshape(1,o_size,1,1).float())
+        self.torch_img_dec.weight = torch.nn.Parameter(dec_weights)
+
+
+        r_patches2 = torch.tensor(self.patches_l2.reshape(Npatches, 5, 5, c_size)).permute(0,3,1,2)
+
+        #debug of activations
+        # act0 = self.torch_dbm_model(torch.tensor(self.patches.copy().reshape(Npatches, 1,1,-1)).permute(0,3,1,2).float())
+
+        # r_patches1 = torch.tensor(self.patches.copy().reshape(Npatches, 3, 3, c_size)).permute(0,3,1,2)
+        # act1 = self.torch_img_model(r_patches1.float()).detach().numpy()
+        # act1[act1<0]=0.0
+        # act0[act0<0]=0.0
+
+        # for t in range(len(self.kernel_labels)):
+        #     self.axs_act[p_count+o_size][t+1].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=act1[:,t], cmap='magma', alpha=1.0, s=1)
+
+        act2 = self.torch_img_model(r_patches2.float())
+        act2[act2<0] = 0
+
+        act2 = act2.detach().numpy().reshape(Npatches,-1)
+
+        x_embedded_l2 = TSNE(n_components=2, learning_rate='auto',init='random',
+                                    perplexity=20, random_state=42).fit_transform(act2)
+
+
+        self.axs_sepd[p_count].scatter(x_embedded_l2[:,0],x_embedded_l2[:,1], c=self.labels, cmap='tab10', alpha=1.0, s=1, vmin=1, vmax=10)
+
+
+        self.torch_dbm_model.cuda()
+        self.torch_dbm_model.eval()
+        self.torch_img_dec.cuda()
+        self.torch_img_dec.eval()
+
+        #predict patches
+        # inp = torch.tensor(np.expand_dims(np.expand_dims(self.patches, 2),3)).float()
+        inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
+        print("imp shape", inp.shape)
+        tmp = self.torch_dbm_model(inp.cuda())
+        tmp[tmp<0]=0 #RELU
+        tmp = self.torch_img_dec(tmp)
+        tmp[tmp<0]=0 #RELU
+        dec_p = tmp.detach().cpu().numpy()[:,0,0,0]
+        # thold = threshold_otsu(dec_p)
+        thold =0
+        mask = dec_p>thold
+        dec_p[mask==False] = 1.0
+        dec_p[mask==True] = 2.0
+
+
+        # dbm - 
+        tmp = self.torch_dbm_model(self.dbm_nd)
+        tmp[tmp<0]=0 #RELU
+        tmp = self.torch_img_dec(tmp)
+        tmp[tmp<0]=0 #RELU
+
+        dec_dbm = tmp.detach().cpu().numpy()[0,0]
+        # dec_dbm=dec_dbm/(np.abs(dec_dbm.max())+0.01) # dec_dbmoder retorna valores entre 0,255 e nao binarios
+        # dec_dbm = (dec_dbm - dec_dbm.min())/(dec_dbm.max() - dec_dbm.min() + 0.001)
+        # thold = threshold_otsu(dec_dbm)
+        mask = dec_dbm>thold
+        #IMPORTANTE: USAR O MESMO THOLD CASO CONTRARIO NAO VAI BATER COM OS PATCHES
+        dec_dbm[mask==False] = 0.0
+        dec_dbm[mask==True] = 1.0
+
+
+        # emin = self.mesh_2d.min() - 0.00
+        # emax = self.mesh_2d.max() - 0.00
+        emin=0
+        emax=1.0
+
+        print("dec_dbm min max", dec_dbm.min(), dec_dbm.max())
+
+        self.axs_dbm[p_count].imshow(dec_dbm, cmap="tab10", extent=[emin, emax, emin, emax], origin='lower', alpha=0.2, vmax=9, vmin=0)
+
+        # for i in range(0,self.mesh_2d.shape[0]):
+        #     for j in range(0,self.mesh_2d.shape[0]):
+        #         x,y = self.mesh_2d[i,j]
+        #         self.axs_dbm[p_count].scatter(x,y, c=dec_dbm[i,j], alpha=0.6, vmax=9, vmin=0, cmap="Set1", marker="s", s=6)
+
+
+        dec_p = dec_p.ravel()-1
+        t_label = self.labels.ravel()-1
+
+        c_mask = dec_p==t_label
+
+        c_emb = self.x_emb_predic[c_mask]
+        e_emb = self.x_emb_predic[c_mask==False]
+
+        self.axs_dbm[p_count].scatter(c_emb[:,0],c_emb[:,1], c=self.labels[c_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
+        self.axs_dbm[p_count].scatter(e_emb[:,0],e_emb[:,1], c=self.labels[c_mask==False], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+
+        # self.axs_dbm[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', alpha=0.7, s=3, vmin=1, vmax=10)
+        
+        # self.axs_dbm[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=dec_p, cmap='tab10', alpha=1.0, s=1, vmin=1, vmax=10)
+
+        dice = my_dice(dec_p,t_label)
+
+        self.patch_dice = dice
+
+        #todo: get dice score!
+
+
+    def run_model(self, p_count):
+
+        self.torch_img_model.cuda()
+        
+        mean_dice = 0.0
+        mean_fdice = 0.0
+        Nims = len(self.gt_imgs)
+        for i, sample  in enumerate(zip(self.allimgs, self.all_limgs, self.gt_imgs)):
+            with torch.no_grad():
+                img_raw, img, gt_img = sample
+                img_t = torch.tensor(img).unsqueeze(0).permute(0,3,1,2).cuda().float()
+                res = self.torch_img_model(img_t)
+                res[res<=0]=0 # relu
+
+                res = maybe_resize(res, img_t.shape)
+
+
+                sal = self.torch_img_dec(res.float())[0,0]
+                sal[sal<0]=0 #relu
+
+                sal = sal.detach().cpu().numpy()
+                # thold = threshold_otsu(sal)
+                thold=0
+                mask = sal>thold
+                sal[mask==False] = 0.0
+                sal[mask] = 1.0
+
+                #decode
+                # sal = self.decode_by_ldecoder(res, img.shape[0:2],torch.tensor(kernel_labels).cuda())
+
+                dice = my_dice(sal,gt_img)
+
+                mean_dice += dice/Nims
+
+                if self.dataset == "schisto":
+                    filter_component_by_area(sal, area_range=[1000,9000])
+                    dice = my_dice(sal,gt_img)
+
+                    mean_dice += dice/Nims
+
+        self.img_dice = mean_dice
+
+
+    def get_filters_max_act(self, activ, f_class):
+
+        # max_a = activ.max(1)
+
+        amax   = np.argmax(activ, axis=1)
+        max_a  = activ[np.arange(activ.shape[0]), amax]
+
+        f_class2 = np.array(f_class).reshape(-1)
+        mclass = f_class2[amax]
+
+        return max_a, mclass
+
+
+
+        
+
+    def get_filter_spec(self, label, activ):
+        lvalues, counts = np.unique(label, return_counts=True)
+        w = []
+        a2 = activ/(activ.max()+1e-8)
+        e = []
+        for l in lvalues:
+            t = label==l
+            temp = a2*t
+            temp = temp / (a2.sum() + 1e-8)
+
+            prob = a2[t] /(a2[t].sum() + 1e-8)
+            temp_entropy = entropy(temp)
+            # temp_entropy = entropy(a2[t])
+            e.append(temp_entropy)
+            w.append(temp.sum())
+
+        mask =  a2>0
+        mlabel = label[mask]
+        tlabels, tcounts = np.unique(mlabel, return_counts=True)
+        probabilities = tcounts / len(mlabel)
+
+        act_e  = entropy(probabilities)
+        # act_e = -np.sum(probabilities * np.log(probabilities) / np.log(np.e))
+
+        w = np.array(w)
+        e = np.array(e)
+
+        args = np.argsort(w)[::-1]
+        sort_w = w[args]
+        spec = sort_w[0] - sort_w[1]
+        fclass = lvalues[args][0]
+        major_class_entropy = e[args][0]
+
+        # exit()
+        return spec, fclass, major_class_entropy, act_e
+
+        
+
+if __name__ == "__main__":
+
+
+    # todo -> carregar de um arquivo, sei la 
+    points = [[0.68727, 0.56855, 1],[0.24339, 0.28890, 0]] #dice de 0.820
+    points = [[0.75759, 0.49084, 1],[0.23558, 0.45938, 0]] # 0.850
+    points = [[0.73779, 0.48171, 1],[0.22992, 0.46750, 0]]
+    points = [[0.72743, 0.50071, 1],[0.20879, 0.45508, 0], [0.33581, 0.56748, 0]]
+    '''1: x=0.73779, y=0.48171, label='1'
+     2: x=0.22992, y=0.46750, label='0'''
+
+    dataset = "fish"
+
+    # points = [[0.81941, 0.51732, 1],[0.44189, 0.23074, 0],[0.43978, 0.76015, 0]] #dice de 0.775
+    # points = [[0.80992, 0.52788, 1],[0.44295, 0.29258, 0]] #0.774
+    # dataset = "plants"
+
+    # points = [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0],[0.15792, 0.69403, 0],[0.15603, 0.64048, 0]] #dice de 0.435/0.628
+    # points = [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0]] #0.401 0.583
+    # dataset = "schisto"
+
+    # points = [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]] #dice de 0.650
+    # points = [[0.53588, 0.24590, 1],[0.02453, 0.74602, 0]] #0.650
+    # points = [[0.57191, 0.15416, 1],[0.27120, 0.72083, 0]] #0.650
+    # dataset = "gbm2d"
+
+
+    # points = [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]] #dice de 0.347
+    # points = [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]] #dice de 0.347
+    # dataset = "refuge"
+
+
+    for mark_norm in [True]:
+        for patches in [True]:
+            explorer = PointExplorer(dataset=dataset, k_size=3, n_svox=25, split=1, 
+                                     points=points, mark_norm=mark_norm, use_patches=patches)
+            print("--------------------------------")
+    # plt.show(block=True)
+
+
+
+
+'''
+    1: x=0.68727, y=0.56855, label='1'
+    2: x=0.24339, y=0.28890, label='0
+    MEAN DICE IS 0.820  0.000'''
+
+# plants
+#     1: x=0.81941, y=0.51732, label='1'
+# 2: x=0.44189, y=0.23074, label='0'
+# 3: x=0.43978, y=0.76015, label='0'
+# MEAN DICE IS 0.775  0.000
+
+
+# schisto
+# 1: x=0.91970, y=0.57394, label='1'
+# 2: x=0.13139, y=0.25749, label='0'
+# 3: x=0.15792, y=0.69403, label='0'
+# 4: x=0.15603, y=0.64048, label='0'
+
+# gbm2d
+# 1: x=0.60517, y=0.20093, label='1'
+# 2: x=0.03700, y=0.43120, label='0'
+# 3: x=0.40978, y=0.88813, label='0'
+# MEAN DICE IS 0.650  0.000
+
+
+# refuge
+# 1: x=0.21892, y=0.04493, label='1'
+# 2: x=0.42581, y=0.62565, label='0'
+# 3: x=0.12181, y=0.81065, label='0'
+# MEAN DICE IS 0.347  0.000
+
+# points = [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]] #dice de 0.435/0.628
+#     dataset = "schisto"
