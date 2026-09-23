@@ -295,6 +295,7 @@ class PointExplorer:
         self.torch_img_dec = None
         self.dbm_nd = None
         self.dbm_2d = None
+        self.prev_wrong_mask = None
         
 
         self.mark_norm=mark_norm
@@ -305,11 +306,13 @@ class PointExplorer:
         self.fig, self.axs_act = plt.subplots(Npoints, (Npoints+1), figsize=(4*(Npoints+1),4*(Npoints)), constrained_layout=True)
         # gs = self.fig.add_gridspec(Npoints,Npoints)
 
-        self.fig2, self.axs2 = plt.subplots(3, Npoints, figsize=(4*Npoints, 4*3), constrained_layout=True)
+        self.fig2, self.axs2 = plt.subplots(5, Npoints, figsize=(3*Npoints, 3*5), constrained_layout=True)
         # gs2 = self.fig2.add_gridspec(3,Npoints)
         self.axs_dbm  = self.axs2[0]
-        self.axs_maxa = self.axs2[1]
-        self.axs_sepd = self.axs2[2]
+        self.axs_maxa_o = self.axs2[1]
+        self.axs_maxa_d = self.axs2[2]
+        self.axs_maxa_b = self.axs2[3]
+        self.axs_sepd = self.axs2[4]
 
 
         if self.tune_filters or self.tune_bias:
@@ -345,14 +348,20 @@ class PointExplorer:
 
                 for _,p in enumerate(self.selected_points):
                     self.axs_act[p_count][0].scatter(
-                            p.x, p.y, color="red", s=40, marker="*", #zonder=5
+                            p.x, p.y, color="black", s=40, marker="*", #zonder=5
                     )
                     self.axs_dbm[p_count].scatter(
-                            p.x, p.y, color="red", s=40, marker="*", #zonder=5
+                            p.x, p.y, color="black", s=40, marker="*", #zonder=5
                     )
-                    self.axs_maxa[p_count].scatter(
-                            p.x, p.y, color="red", s=40, marker="*", #zonder=5
+                    self.axs_maxa_o[p_count].scatter(
+                            p.x, p.y, color="black", s=40, marker="*", #zonder=5
                     )
+                    self.axs_maxa_d[p_count].scatter(
+                                                p.x, p.y, color="black", s=40, marker="*", #zonder=5
+                                        )
+                    self.axs_maxa_b[p_count].scatter(
+                                                p.x, p.y, color="black", s=40, marker="*", #zonder=5
+                                        )
                 # break
             self.conf_plt()
             if show_plots:
@@ -372,10 +381,10 @@ class PointExplorer:
         if not os.path.exists(prefix):
             os.makedirs(prefix)
 
-        self.fig.savefig(f"{prefix}/act_{posfix}.png")
-        self.fig2.savefig(f"{prefix}/el_{posfix}.png")
+        self.fig.savefig(f"{prefix}/act_{posfix}")
+        self.fig2.savefig(f"{prefix}/el_{posfix}")
         if self.tune_filters or self.tune_bias:
-            self.fig3.savefig(f"{prefix}/loss_{posfix}.png")
+            self.fig3.savefig(f"{prefix}/loss_{posfix}")
             
                 
     def conf_plt(self):
@@ -397,7 +406,9 @@ class PointExplorer:
             self.axs_act[p_count][0].set_ylabel(f"Click {p_count}")
 
         self.axs_dbm[0].set_ylabel("DBM")
-        self.axs_maxa[0].set_ylabel("max. act.")
+        self.axs_maxa_o[0].set_ylabel("max. act.")
+        self.axs_maxa_d[0].set_ylabel("max. act.")
+        self.axs_maxa_b[0].set_ylabel("max. act.")
         self.axs_sepd[0].set_ylabel("t-sne l2")
 
         self.fig.suptitle("filter specificity (spec.), major class entropy (mce), activation entropy (ae)")
@@ -454,15 +465,15 @@ class PointExplorer:
         # self.ax_proj.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=3, picker=True)
 
 
-        Nmesh = 50
+        Nmesh = 100
         incr = 1/Nmesh
         s_x = np.linspace(0, 1-incr, Nmesh) + incr/2
         s_y = np.linspace(0, 1-incr, Nmesh) + incr/2
         # full coordinate arrays
-        xx, yy = np.meshgrid(s_x, s_y)
+        self.xx, self.yy = np.meshgrid(s_x, s_y)
         self.dbm_nd = torch.zeros((1,Nmesh, Nmesh, self.z_patches.shape[1]))
 
-        self.mesh_2d = np.concatenate((xx.reshape(Nmesh,Nmesh,1), yy.reshape(Nmesh,Nmesh,1)), axis=2)
+        self.mesh_2d = np.concatenate((self.xx.reshape(Nmesh,Nmesh,1), self.yy.reshape(Nmesh,Nmesh,1)), axis=2)
 
         # print(self.mesh_2d)
         for i in range(0,Nmesh):
@@ -620,32 +631,9 @@ class PointExplorer:
             tmp_center = (centers_array-tmean)/(tstd*tstd+1e-8)
 
             bias       = np.matmul(tmean, tmp_center.transpose())
-            acts       = np.matmul(self.patches, tmp_center.transpose()) - bias
 
         else:
             tmp_center = normalize_patch(centers_array, self.patches)
-            acts = np.matmul(self.z_patches, tmp_center.transpose())
-
-        acts[acts<0]=0
-
-        # update activation map
-        filter_classes = []
-        for i, c in enumerate(self.selected_centers):
-            self.axs_act[p_count, i+1].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=acts[:,i], cmap='magma', alpha=1.0, s=1)
-
-            spec, fclass, mce, act_e  = self.get_filter_spec(self.labels.ravel(),acts[:,i])
-
-            self.axs_act[p_count, i+1].set_xlabel(f"spec {spec:.3f} - {fclass-1} mce:{mce:.2f} ae:{act_e:.2f}")
-
-            filter_classes.append(fclass)
-
-
-        ##### update max activation
-        max_a, max_c = self.get_filters_max_act(acts, filter_classes)
-
-        # self.axs_maxa[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=0.1, s=1.0)
-
-        self.axs_maxa[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=max_c, cmap="tab10", vmin=1, vmax=10, alpha=1.0, s=max_a)
 
 
         #################################################### creating models
@@ -748,9 +736,9 @@ class PointExplorer:
         # inp = torch.tensor(np.expand_dims(np.expand_dims(self.patches, 2),3)).float()
         inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
         print("imp shape", inp.shape)
-        tmp = self.torch_dbm_model(inp.cuda())
-        tmp[tmp<0]=0 #RELU
-        tmp = self.torch_img_dec(tmp)
+        acts = self.torch_dbm_model(inp.cuda())
+        acts[acts<0]=0 #RELU
+        tmp = self.torch_img_dec(acts)
         # tmp[tmp<0]=0 #RELU
         tmp = torch.nn.functional.softmax(tmp, dim=1)
         print("tmp.shape", tmp.shape)
@@ -800,13 +788,39 @@ class PointExplorer:
         dec_p = dec_p.ravel()-1
         t_label = self.labels.ravel()-1
 
-        c_mask = dec_p==t_label
+        wrong_mask = dec_p!=t_label
+        corr_mask  = wrong_mask==False
 
-        c_emb = self.x_emb_predic[c_mask]
-        e_emb = self.x_emb_predic[c_mask==False]
 
-        self.axs_dbm[p_count].scatter(c_emb[:,0],c_emb[:,1], c=self.labels[c_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
-        self.axs_dbm[p_count].scatter(e_emb[:,0],e_emb[:,1], c=self.labels[c_mask==False], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+        if self.prev_wrong_mask is None:
+            c_emb = self.x_emb_predic[wrong_mask==False]
+            w_emb = self.x_emb_predic[wrong_mask]
+            self.axs_dbm[p_count].scatter(c_emb[:,0],c_emb[:,1], c=self.labels[wrong_mask==False], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
+            self.axs_dbm[p_count].scatter(w_emb[:,0],w_emb[:,1], c=self.labels[wrong_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+        else:
+            now_corr_mask   = self.prev_wrong_mask*(wrong_mask==False)
+            now_wrong_mask  = (self.prev_wrong_mask==False)*(wrong_mask) 
+
+            wrong_wrong_m   = self.prev_wrong_mask*wrong_mask
+
+            corr_corr_m     = (self.prev_wrong_mask==False) * (wrong_mask==False)
+
+            nc_emb = self.x_emb_predic[now_corr_mask]
+            nw_emb = self.x_emb_predic[now_wrong_mask]
+            c_emb = self.x_emb_predic[corr_corr_m]
+            w_emb = self.x_emb_predic[wrong_wrong_m]
+
+
+            self.axs_dbm[p_count].scatter(c_emb[:,0],c_emb[:,1], c=self.labels[corr_corr_m], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
+            self.axs_dbm[p_count].scatter(w_emb[:,0],w_emb[:,1], c=self.labels[wrong_wrong_m], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+
+            self.axs_dbm[p_count].scatter(nw_emb[:,0],nw_emb[:,1], c=self.labels[now_wrong_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="red")
+            self.axs_dbm[p_count].scatter(nc_emb[:,0],nc_emb[:,1], c=self.labels[now_corr_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="green")
+
+            print(f"total: {np.count_nonzero(now_corr_mask)+np.count_nonzero(now_wrong_mask)+np.count_nonzero(wrong_wrong_m)+np.count_nonzero(corr_corr_m)}")
+                        
+
+        self.prev_wrong_mask = wrong_mask.copy()
 
         # self.axs_dbm[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', alpha=0.7, s=3, vmin=1, vmax=10)
         
@@ -815,6 +829,95 @@ class PointExplorer:
         dice = my_dice(dec_p,t_label)
 
         self.patch_dice = dice
+
+        acts = acts.squeeze(-1).squeeze(-1).detach().cpu().numpy()
+
+        # update activation map
+        filter_classes = []
+        for i, c in enumerate(self.selected_centers):
+            self.axs_act[p_count, i+1].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=acts[:,i], cmap='magma', alpha=1.0, s=1)
+
+            spec, fclass, mce, act_e  = self.get_filter_spec(self.labels.ravel(),acts[:,i])
+
+            self.axs_act[p_count, i+1].set_xlabel(f"spec {spec:.3f} - {fclass-1} mce:{mce:.2f} ae:{act_e:.2f}")
+
+            filter_classes.append(fclass)
+
+
+        ##### update max activation
+        print("FILTER CLASS", self.kernel_labels, filter_classes)
+        max_a, max_c = self.get_filters_max_act(acts, self.kernel_labels)
+        norm_max_a = max_a/max_a.max()
+
+        np_klabel = np.array(self.kernel_labels)
+
+        if not 0 in self.kernel_labels:
+            max_a = np.max(acts, axis=1)
+            norm_max_a = max_a/max_a.max()
+            diff_win = norm_max_a
+        elif not 1 in self.kernel_labels:
+            max_a = np.max(acts, axis=1)
+            norm_max_a = max_a/max_a.max()
+            diff_win = norm_max_a*-1
+
+        else:
+            mask = np_klabel ==1
+            print("acts.shape", acts.shape, mask.shape)
+            norm_acts = acts/acts.max()
+            a_fg = norm_acts[:,np_klabel==1]
+            a_bg = norm_acts[:,np_klabel==0]
+            max_fg = np.max(a_fg, axis=1, keepdims=True)
+            max_bg = np.max(a_bg, axis=1, keepdims=True)
+            print("max_fg", max_fg.shape, max_bg.shape)
+
+            conc = np.concatenate((max_bg, max_fg), axis=1)
+
+            asort = np.argsort(-conc, axis=1)
+
+            sorted = conc[np.arange(conc.shape[0])[:,None], asort]
+
+            diff_win = sorted[:,0] - sorted[:,1]
+
+            w = asort[:,0] - asort[:,1] # 1 for fg and -1 for bg
+            # w = asort[:,1] - asort[:,0] # -1 for fg and 0 for bg
+
+
+            diff_win *=w
+
+            # tfig, taxs = plt.subplots(1,1)
+            # bins = np.linspace(norm_max_a.min(), norm_max_a.max(), 30)
+            # taxs.hist(norm_max_a[w == -1], bins=bins, alpha=0.6, color="blue", label="bg")
+            # taxs.hist(norm_max_a[w ==  1], bins=bins, alpha=0.6, color="red",  label="fg")
+            # tfig.savefig("tmp.png")
+
+            
+        # self.axs_maxa_o[p_count].imshow(dec_dbm, cmap="tab10", extent=[emin, emax, emin, emax], origin='lower', alpha=0., vmax=9, vmin=0)
+        self.axs_maxa_o[p_count].contour(self.xx, self.yy, dec_dbm, colors='k', linewidths=0.03)
+        self.axs_maxa_d[p_count].contour(self.xx, self.yy, dec_dbm, colors='k', linewidths=0.03)
+        self.axs_maxa_b[p_count].contour(self.xx, self.yy, dec_dbm, colors='k', linewidths=0.03)
+
+        # self.axs_maxa_o[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=max_c, cmap="tab10", vmin=0, vmax=9, alpha=norm_max_a, s=3.0)
+        self.axs_maxa_o[p_count].scatter(self.x_emb_predic[corr_mask,0],self.x_emb_predic[corr_mask,1], c=max_c[corr_mask], cmap="tab10", vmin=0, vmax=9, alpha=norm_max_a[corr_mask], s=3.0)
+        self.axs_maxa_o[p_count].scatter(self.x_emb_predic[wrong_mask,0],self.x_emb_predic[wrong_mask,1], facecolors=None, s=3.0, edgecolors="black")#alpha=norm_max_a[wrong_mask]
+
+
+
+
+
+        # self.axs_maxa_b[p_count].scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=diff_win, cmap="seismic", vmin=-1, vmax=1, alpha=norm_max_a, s=5.0)
+        self.axs_maxa_b[p_count].scatter(self.x_emb_predic[corr_mask,0],self.x_emb_predic[corr_mask,1], c=max_c[corr_mask], cmap="tab10", vmin=0, vmax=9, alpha=abs(diff_win)[corr_mask], s=3.0+20*norm_max_a[corr_mask])
+        self.axs_maxa_b[p_count].scatter(self.x_emb_predic[wrong_mask,0],self.x_emb_predic[wrong_mask,1], facecolors=None, edgecolors="black", s=20*norm_max_a[wrong_mask])
+
+        
+        self.axs_maxa_d[p_count].scatter(self.x_emb_predic[corr_mask,0],self.x_emb_predic[corr_mask,1], c=max_c[corr_mask], cmap="tab10", vmin=0, vmax=9, alpha=abs(diff_win)[corr_mask], s=3.0)
+        self.axs_maxa_d[p_count].scatter(self.x_emb_predic[wrong_mask,0],self.x_emb_predic[wrong_mask,1],facecolors=None, edgecolors="black" , s=3.0)
+        
+        self.axs_maxa_o[p_count].set_ylabel("max act (c=class, o=max_a)")
+        self.axs_maxa_b[p_count].set_ylabel("max act (c=diff, o=max_a)")
+        self.axs_maxa_d[p_count].set_ylabel("max act (c=class, o=diff)")
+
+
+    
 
         #todo: get dice score!
 
@@ -922,27 +1025,27 @@ if __name__ == "__main__":
 
     exps = [
         ["fish", [[0.75759, 0.49084, 1],[0.23558, 0.45938, 0]], "exp1"],
-        ["fish", [[0.72743, 0.50071, 1],[0.20879, 0.45508, 0], [0.33581, 0.56748, 0]], "exp2"],
+        # ["fish", [[0.72743, 0.50071, 1],[0.20879, 0.45508, 0], [0.33581, 0.56748, 0]], "exp2"],
 
-        ["plants", [[0.81941, 0.51732, 1],[0.44189, 0.23074, 0],[0.43978, 0.76015, 0]], "exp1"],
-        ["plants", [[0.80992, 0.52788, 1],[0.44295, 0.29258, 0]], "exp2"],
+        # ["plants", [[0.81941, 0.51732, 1],[0.44189, 0.23074, 0],[0.43978, 0.76015, 0]], "exp1"],
+        # ["plants", [[0.80992, 0.52788, 1],[0.44295, 0.29258, 0]], "exp2"],
 
-        ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0],[0.15792, 0.69403, 0],[0.15603, 0.64048, 0]], "exp1"],
-        ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0]], "exp2"],
+        # ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0],[0.15792, 0.69403, 0],[0.15603, 0.64048, 0]], "exp1"],
+        # ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0]], "exp2"],
 
-        ["gbm2d", [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]], "exp1"],
-        ["gbm2d", [[0.53588, 0.24590, 1],[0.02453, 0.74602, 0]], "exp2"],
+        # ["gbm2d", [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]], "exp1"],
+        # ["gbm2d", [[0.53588, 0.24590, 1],[0.02453, 0.74602, 0]], "exp2"],
 
-        ["refuge", [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]], "exp1"],
-        ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
+        # ["refuge", [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]], "exp1"],
+        # ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
 
     ]
 
     show_plots = False
 
-    for mark_norm in [False, True]:
-        for patches in [False, True]:
-            for tune_bias in [False, True]:
+    for mark_norm in [False]:
+        for patches in [False]:
+            for tune_bias in [True]:
                 for tune_filters in [False]:
                     for e in exps:
                         dataset = e[0]
