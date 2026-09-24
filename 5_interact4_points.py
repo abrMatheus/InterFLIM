@@ -17,14 +17,19 @@ import time
 from matplotlib.widgets import Button
 from dataclasses import dataclass
 import tkinter as tk
+from tkinter.simpledialog import askstring
 
-from sklearn.metrics.pairwise import manhattan_distances
+from sklearn.metrics.pairwise import manhattan_distances, euclidean_distances, cosine_distances
 
 from CONFIG import config
 
+# from pyflim import layers
+from skimage.filters import threshold_otsu
+
+
 from scipy.stats import entropy
 
-from sklearn.manifold import TSNE
+from sklearn.manifold import TSNE, MDS
 
 from skimage import io, measure
 def filter_component_by_area(saliency, area_range=[2500,10000]):
@@ -502,8 +507,19 @@ class PointExplorer:
         self.torch_dbm_model.weight.requires_grad = self.tune_filters
         self.torch_dbm_model.bias.requires_grad = self.tune_bias
 
+        self.torch_dbm_model.cuda()
+        self.torch_img_dec.cuda()
+
         inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
         t_label = torch.tensor(self.labels.ravel()-1).float()
+
+        tmp = self.torch_dbm_model(inp.cuda())
+        tmp = torch.relu(tmp)
+        tmp = self.torch_img_dec(tmp)
+        dec_p = tmp.squeeze(-1).squeeze(-1)
+        dec_bin = torch.nn.functional.softmax(dec_p, dim=1)
+        dec_bin = dec_bin.argmax(axis=1).detach().cpu().numpy()
+        i_dsc = my_dice(dec_bin.ravel(), self.labels.ravel()-1)
 
         optimizer = torch.optim.Adam(
             filter(lambda p: p.requires_grad, self.torch_dbm_model.parameters()),
@@ -530,6 +546,8 @@ class PointExplorer:
 
         tr_loss = []
         acc_log = []
+        all_preds = None
+        all_labels = None
         for epoch in range(epochs):
 
             running_loss = 0.0
@@ -538,49 +556,32 @@ class PointExplorer:
 
                 optimizer.zero_grad()
 
-                tmp = self.torch_dbm_model(inputs)
-                print("after conv:", tmp.min().item(), tmp.max().item(), tmp.mean().item())
+                tmp = self.torch_dbm_model(inputs.cuda())
                 tmp = torch.relu(tmp)
-                print("after relu:", tmp.min().item(), tmp.max().item(), tmp.mean().item())
 
                 tmp = self.torch_img_dec(tmp)
-                print("after dec:", tmp.min().item(), tmp.max().item(), tmp.mean().item())
-                # tmp = torch.relu(tmp)
-                # print("after dec relu:", tmp.min().item(), tmp.max().item(), tmp.mean().item())
-                # dec_p = tmp[:,0,0,0]
                 dec_p = tmp.squeeze(-1).squeeze(-1)
-                # dec_p[dec_p>0] = 1.0
-
-                # k = 1.0
-                # decp_smooth = torch.tanh(k * dec_p)
-                # print("after smooth:", tmp.min().item(), tmp.max().item(), tmp.mean().item())
-
-
-
-                # print("dec label", dec_p.shape, t_label.shape, dec_p.min(), dec_p.max(), t_label.min(), t_label.max(), decp_smooth.min(), decp_smooth.max())
-                # loss = criterion(decp_smooth, labels.float())
-                # loss = criterion(dec_p, labels.float())
-                # loss = criterion(dec_p, labels.long()) #cross entropy
-                loss = criterion(dec_p.cuda(), labels.int().cuda()) #cross entropy
+                dec_bin = dec_p.clone()
+                
+                loss = criterion(dec_p, labels.int().cuda()) #cross entropy
 
                 loss.backward()
-                # for name, p in self.torch_dbm_model.named_parameters():
-                #     if p.grad is None:
-                #         print("p", name, " has no grad")
-                #     else:
-                #         print("p", name, p.grad.norm())
                 optimizer.step()
                 running_loss += loss.item()
-                dec_bin = dec_p.clone()
-                # dec_bin[dec_bin<0]=0.0
-                # dec_bin[dec_bin>0]=1.0
+
+                
                 dec_bin = torch.nn.functional.softmax(dec_bin, dim=1)
                 dec_bin = dec_bin.argmax(axis=1)
-                # correct = (dec_bin == labels)
-                # acc = correct.float().mean().item()
-                dsc = my_dice(dec_bin.detach().numpy(), labels.detach().numpy())
-                print(f"dsc {dsc*100 :.2f}", self.torch_dbm_model.bias)
-                acc_log.append(dsc)
+                
+                if all_preds is None:
+                    all_preds  = dec_bin.detach().cpu().numpy().ravel()
+                    all_labels =  labels.detach().numpy().ravel()
+                else:
+                    all_preds = np.concatenate((all_preds,dec_bin.detach().cpu().numpy().ravel()))
+                    all_labels = np.concatenate((all_labels, labels.detach().numpy().ravel()))
+
+            running_dsc = my_dice(all_preds, all_labels)
+            acc_log.append(running_dsc)
             tr_loss.append(running_loss/len(train_ds))
             # todo early stopping
             # break
@@ -604,6 +605,8 @@ class PointExplorer:
 
         self.axs_loss[p_count].set_ylabel("loss")
         ax_acc.set_ylabel("dsc", color="orange")
+        print("Done training!")
+        ax_acc.set_title(f"i f dice: {i_dsc:.3f} x {running_dsc:.3f}")
 
 
     def create_and_tune(self, p_count, layer=1):
@@ -649,8 +652,8 @@ class PointExplorer:
 
         kernels_dbm = (centers_array - use_mean)/(use_std*use_std+1e-8)
         bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0] + 0.001
-        if self.tune_filters or self.tune_bias and p_count==0:
-            kernels_dbm /= np.linalg.norm(kernels_dbm, axis=1).reshape(-1,1)
+        # if self.tune_filters or self.tune_bias and p_count==0:
+        #     kernels_dbm /= np.linalg.norm(kernels_dbm, axis=1).reshape(-1,1)
         kernels_img = kernels_dbm.copy()
         bias_img    = bias_dbm.copy()
 
@@ -748,19 +751,18 @@ class PointExplorer:
         inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
         print("imp shape", inp.shape)
         acts = self.torch_dbm_model(inp.cuda())
-        acts[acts<0]=0 #RELU
+        acts = torch.relu(acts)
+
         tmp = self.torch_img_dec(acts)
-        # tmp[tmp<0]=0 #RELU
+        tmp = tmp.squeeze(-1).squeeze(-1)
+
         tmp = torch.nn.functional.softmax(tmp, dim=1)
-        print("tmp.shape", tmp.shape)
-        tmp = tmp.argmax(axis=1)
-        print("tmp.shape", tmp.shape)
-        dec_p = tmp.detach().cpu().numpy()[:,0,0]
-        # thold = threshold_otsu(dec_p)
+        dec_p = tmp.argmax(axis=1).detach().cpu().numpy()
+
         thold =0
         mask = dec_p>thold
-        dec_p[mask==False] = 1.0
-        dec_p[mask==True] = 2.0
+        # dec_p[mask==False] = 1.0
+        # dec_p[mask==True] = 2.0
 
         print("decp_p.shape", dec_p.shape)
 
@@ -796,7 +798,7 @@ class PointExplorer:
         #         self.axs_dbm[p_count].scatter(x,y, c=dec_dbm[i,j], alpha=0.6, vmax=9, vmin=0, cmap="Set1", marker="s", s=6)
 
 
-        dec_p = dec_p.ravel()-1
+        # dec_p = dec_p.ravel()-1
         t_label = self.labels.ravel()-1
 
         wrong_mask = dec_p!=t_label
@@ -806,6 +808,7 @@ class PointExplorer:
         if self.prev_wrong_mask is None:
             c_emb = self.x_emb_predic[wrong_mask==False]
             w_emb = self.x_emb_predic[wrong_mask]
+
             self.axs_dbm[p_count].scatter(c_emb[:,0],c_emb[:,1], c=self.labels[wrong_mask==False], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
             self.axs_dbm[p_count].scatter(w_emb[:,0],w_emb[:,1], c=self.labels[wrong_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
         else:
@@ -1047,16 +1050,16 @@ if __name__ == "__main__":
         # ["gbm2d", [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]], "exp1"],
         # ["gbm2d", [[0.53588, 0.24590, 1],[0.02453, 0.74602, 0]], "exp2"],
 
-        # ["refuge", [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]], "exp1"],
-        # ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
+        ["refuge", [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]], "exp1"],
+        ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
 
     ]
 
     show_plots = False
 
     for mark_norm in [False, True]:
-        for patches in [False, True]:
-            for tune_bias in [False,True]:
+        for patches in [True]:
+            for tune_bias in [False, True]:
                 for tune_filters in [False]:
                     for e in exps:
                         dataset = e[0]
