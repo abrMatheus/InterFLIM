@@ -17,19 +17,14 @@ import time
 from matplotlib.widgets import Button
 from dataclasses import dataclass
 import tkinter as tk
-from tkinter.simpledialog import askstring
 
-from sklearn.metrics.pairwise import manhattan_distances, euclidean_distances, cosine_distances
+from sklearn.metrics.pairwise import manhattan_distances
 
 from CONFIG import config
 
-from pyflim import layers
-from skimage.filters import threshold_otsu
-
-
 from scipy.stats import entropy
 
-from sklearn.manifold import TSNE, MDS
+from sklearn.manifold import TSNE
 
 from skimage import io, measure
 def filter_component_by_area(saliency, area_range=[2500,10000]):
@@ -289,6 +284,7 @@ class PointExplorer:
         self.selected_points = []
         self.kernel_labels = []
         self.selected_centers = []
+        self.raw_coords = []
 
         self.torch_img_model = None
         self.torch_dbm_model = None
@@ -332,6 +328,7 @@ class PointExplorer:
                     best_a, best_I, b_name, best_coord, best_vector = get_best_act(self.allimgs, self.all_limgs,self.imfolder, self.imlist, center, self.mdata, self.sdata, self.k_size, 1)
                     print("patches", b_name,[int(best_coord/best_I.shape[1]), best_coord%best_I.shape[1]])
                     self.selected_centers.append(best_vector.reshape(1,-1).copy())
+                    self.raw_coords.append(best_coord)
                 else:  
                     self.selected_centers.append(inverse_norm(center, self.patches))
 
@@ -438,6 +435,8 @@ class PointExplorer:
         self.patches, self.labels, nn_dict, nn_inv_dict, appa_dict, appa_inv_dict = load_exp_nninv(exp_folder_nnp)
 
         self.patches_l2 = np.load(f"s_patches/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}/not_norm_patches_l2.npy")
+        self.patches_l3 = np.load(f"s_patches/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}/not_norm_patches_l3.npy")
+
 
         self.mdata = self.patches.mean(0)
         self.sdata = self.patches.std(0)
@@ -496,7 +495,8 @@ class PointExplorer:
         self.patch_1cycle = inverse_norm(self.patch_1cycle, self.patches)
 
 
-    def tune_model(self, p_count):
+    def tune_model(self, p_count, layer=1):
+        
         if self.tune_filters==False and self.tune_bias == False:
             return
         self.torch_dbm_model.weight.requires_grad = self.tune_filters
@@ -585,17 +585,19 @@ class PointExplorer:
             # todo early stopping
             # break
         
+        co,ci,k,_ = self.torch_img_model.weight.shape
 
         with torch.no_grad():
             new_weight = (
                 self.torch_dbm_model.weight
                 .permute(0,2,3,1)
-                .reshape_as(self.torch_img_model.weight)
+                .reshape((co,k,k,ci))
                 .permute(0,3,1,2)
             )
+            
             self.torch_img_model.weight.copy_(new_weight)
             self.torch_img_model.bias.copy_(self.torch_dbm_model.bias.reshape(self.torch_img_model.bias.shape))
-        
+        # exit()
         self.axs_loss[p_count].plot(tr_loss)
         ax_acc = self.axs_loss[p_count].twinx()
         ax_acc.plot(acc_log, c='orange')
@@ -603,19 +605,10 @@ class PointExplorer:
         self.axs_loss[p_count].set_ylabel("loss")
         ax_acc.set_ylabel("dsc", color="orange")
 
-            
-    def update(self,p_count):
-        print("Update for points:")
 
-        for i, p in enumerate(self.selected_points, start=1):
-            print(
-                f"{i}: x={p.x:.3f}, "
-                f"y={p.y:.3f}, "
-                f"label='{p.label}'"
-            )
-
+    def create_and_tune(self, p_count, layer=1):
         #################################################
-
+        
         centers_array = np.array(self.selected_centers)[:,0,:]
 
         if self.mark_norm:
@@ -637,12 +630,15 @@ class PointExplorer:
 
 
         #################################################### creating models
-        f_size     = centers_array.shape[1]
-        Npatches   = self.patches.shape[0]
-        c_size     = self.patches.shape[1]
-        c_size     = int(c_size/(self.k_size*self.k_size))
-        o_size = centers_array.shape[0]
 
+        f_size     = centers_array.shape[1]
+        self.Npatches   = self.patches.shape[0]
+        c_size     = self.patches.shape[1]
+        self.c_size     = int(c_size/(self.k_size*self.k_size))
+        o_size = centers_array.shape[0]
+        # o_size = p_count+1
+
+        print("f c o p k", f_size, self.c_size, o_size, self.patches.shape[1], self.k_size)
 
         if self.mark_norm:
             use_mean = tmean
@@ -650,8 +646,6 @@ class PointExplorer:
         else:
             use_mean = self.mdata.reshape(1,-1)
             use_std  = self.sdata.reshape(1,-1)
-
-        print("use_mean ", use_mean.shape, use_std.shape, centers_array.shape)
 
         kernels_dbm = (centers_array - use_mean)/(use_std*use_std+1e-8)
         bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0] + 0.001
@@ -668,7 +662,7 @@ class PointExplorer:
             del self.torch_dbm_model
             del self.torch_img_dec
                     
-        self.torch_img_model = torch.nn.Conv2d(in_channels=c_size, out_channels=o_size, kernel_size=self.k_size, stride=1, bias=True, padding=0)
+        self.torch_img_model = torch.nn.Conv2d(in_channels=self.c_size, out_channels=o_size, kernel_size=self.k_size, stride=1, bias=True, padding=0)
         self.torch_img_dec = torch.nn.Conv2d(in_channels=o_size, out_channels=2, kernel_size=1, stride=1, bias=False, padding=0)
         self.torch_dbm_model = torch.nn.Conv2d(in_channels=centers_array.shape[1], out_channels=o_size, kernel_size=1, stride=1, bias=True, padding=0)
 
@@ -676,7 +670,7 @@ class PointExplorer:
         kernels_dbm = kernels_dbm.reshape(o_size,1,1,f_size).copy()
         kernels_dbm = torch.tensor(kernels_dbm).permute(0,3,1,2)
 
-        kernels_img = kernels_img.reshape(o_size,self.k_size,self.k_size,c_size)
+        kernels_img = kernels_img.reshape(o_size,self.k_size,self.k_size,self.c_size)
         kernels_img = torch.tensor(kernels_img).permute(0,3,1,2)
 
 
@@ -685,6 +679,8 @@ class PointExplorer:
 
         self.torch_dbm_model.weight = torch.nn.Parameter(kernels_dbm.float())
         self.torch_dbm_model.bias = torch.nn.Parameter(-torch.tensor(bias_dbm).float())
+
+        print("weights", self.torch_dbm_model.weight.shape, self.torch_img_model.weight.shape) #1,9,1,1 x 1,1,3,3
 
 
         labels = []
@@ -700,9 +696,24 @@ class PointExplorer:
         
         self.torch_img_dec.weight = torch.nn.Parameter(dec_weights)
 
-        self.tune_model(p_count)
+        self.tune_model(p_count, layer=1)
 
-        r_patches2 = torch.tensor(self.patches_l2.reshape(Npatches, 5, 5, c_size)).permute(0,3,1,2)
+    def update(self,p_count):
+        print("Update for points:")
+
+        for i, p in enumerate(self.selected_points, start=1):
+            print(
+                f"{i}: x={p.x:.3f}, "
+                f"y={p.y:.3f}, "
+                f"label='{p.label}'"
+            )
+
+        self.create_and_tune(p_count, layer=1)
+
+        # self.create_and_tune_l2(p_count)
+        # self.create_and_tune_l3(p_count)
+
+        r_patches2 = torch.tensor(self.patches_l2.reshape(self.Npatches, 5, 5, self.c_size)).permute(0,3,1,2)
 
         #debug of activations
         # act0 = self.torch_dbm_model(torch.tensor(self.patches.copy().reshape(Npatches, 1,1,-1)).permute(0,3,1,2).float())
@@ -718,7 +729,7 @@ class PointExplorer:
         act2 = self.torch_img_model(r_patches2.float())
         act2[act2<0] = 0
 
-        act2 = act2.detach().numpy().reshape(Npatches,-1)
+        act2 = act2.detach().numpy().reshape(self.Npatches,-1)
 
         x_embedded_l2 = TSNE(n_components=2, learning_rate='auto',init='random',
                                     perplexity=20, random_state=42).fit_transform(act2)
@@ -1043,9 +1054,9 @@ if __name__ == "__main__":
 
     show_plots = False
 
-    for mark_norm in [False]:
-        for patches in [False]:
-            for tune_bias in [True]:
+    for mark_norm in [False, True]:
+        for patches in [False, True]:
+            for tune_bias in [False,True]:
                 for tune_filters in [False]:
                     for e in exps:
                         dataset = e[0]
