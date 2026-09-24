@@ -330,7 +330,7 @@ class PointExplorer:
 
 
         if self.tune_filters or self.tune_bias:
-            self.fig3, self.axs_loss = plt.subplots(1,Npoints, figsize=(4*Npoints,4), constrained_layout=True)
+            self.fig3, self.axs_loss = plt.subplots(3,Npoints, figsize=(4*Npoints,4), constrained_layout=True)
         
         self.prepare_data()
         print("prepare data - done")
@@ -361,7 +361,10 @@ class PointExplorer:
 
                 self.run_model(p_count)
 
-                self.axs_dbm[p_count].set_xlabel(f"P_dsc:{self.patch_dice:.3f} I_dsc:{self.img_dice:.3f}")
+                self.axs_dbm[p_count].set_xlabel(f"P_dsc:{self.patch_dice:.3f} I_dsc:{self.img_dice_l1:.3f}")
+
+                self.axs_sepd_l2[p_count].set_xlabel(f"dsc:{self.img_dice_l2:.3f}")
+                self.axs_sepd_l3[p_count].set_xlabel(f"dsc:{self.img_dice_l3:.3f}")
 
                 for _,p in enumerate(self.selected_points):
                     self.axs_act[p_count][0].scatter(
@@ -516,35 +519,73 @@ class PointExplorer:
 
 
     def tune_model(self, p_count, layer=1):
-        print("starting tune!")
-
-        if layer>1:
-            img_model, dbm_model, torch_img_dec = self.models[f"layer_{layer}"]
-        else:
-            img_model, dbm_model, torch_img_dec = self.torch_img_model, self.torch_dbm_model, self.torch_img_dec
-
-        self.torch_dbm_model.cuda()
-        self.torch_img_dec.cuda()
+        print("starting tune!", layer)
 
         if self.tune_filters==False and self.tune_bias == False:
+            print("RETURNED BIAS")
             return
-        dbm_model.weight.requires_grad = self.tune_filters
-        dbm_model.bias.requires_grad = self.tune_bias
 
-        inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
+        self.torch_img_model.cuda()
+        self.torch_img_dec.cuda()
+        
+        if layer==1:
+            img_model, dbm_model, torch_img_dec = self.torch_img_model, self.torch_dbm_model, self.torch_img_dec
+            input_patch = self.patch_1cycle
+            # inp = torch.tensor(np.expand_dims(np.expand_dims(input_patch, 2),3)).float()
+            inp = torch.tensor(input_patch.reshape(self.Npatches,3,3,self.c_size)).permute(0,3,1,2).float().cuda()
+        else:
+            if layer==2:
+                input_patch = self.patches_l2
+                inp = torch.tensor(input_patch.reshape(self.Npatches,5,5,self.c_size)).permute(0,3,1,2).float().cuda()
+            else:
+                input_patch = self.patches_l3
+                inp = torch.tensor(input_patch.reshape(self.Npatches,9,9,self.c_size)).permute(0,3,1,2).float().cuda()
+            img_model, dbm_model, torch_img_dec = self.models[f"layer_{layer}"]
+
+            print("pre l1", inp.shape)
+
+            inp = self.torch_img_model(inp)
+            inp = torch.relu(inp)
+
+            print("pos l1", inp.shape)
+
+            if layer==3:
+                self.models["layer_2"][0].cuda()    
+                inp = self.models["layer_2"][0](inp)
+                inp = torch.relu(inp)
+                print("pos conv l2", inp.shape)
+                
+                inp = torch.nn.functional.avg_pool2d(inp, kernel_size=3, stride=2, padding=0)
+                
+                print("pos pool l2", inp.shape)
+                inp = maybe_resize(inp, (3,3))
+                print("pos resize", inp.shape)
+                self.models["layer_2"][0].cpu()
+                                
+
+
+        print("inp.shape", inp.shape)
+
+        img_model.cuda()
+        torch_img_dec.cuda()
+
+        img_model.weight.requires_grad = self.tune_filters
+        img_model.bias.requires_grad = self.tune_bias
+
         t_label = torch.tensor(self.labels.ravel()-1).float()
 
-
-        tmp = self.torch_dbm_model(inp.cuda())
-        tmp = torch.relu(tmp)
-        tmp = self.torch_img_dec(tmp)
-        dec_p = tmp.squeeze(-1).squeeze(-1)
-        dec_bin = torch.nn.functional.softmax(dec_p, dim=1)
-        dec_bin = dec_bin.argmax(axis=1).detach().cpu().numpy()
-        i_dsc = my_dice(dec_bin.ravel(), self.labels.ravel()-1)
+        i_dsc=0
+        if layer==1:
+            tmp = self.torch_img_model(inp)
+            tmp = torch.relu(tmp)
+            tmp = self.torch_img_dec(tmp)
+            dec_p = tmp.squeeze(-1).squeeze(-1)
+            dec_bin = torch.nn.functional.softmax(dec_p, dim=1)
+            dec_bin = dec_bin.argmax(axis=1).detach().cpu().numpy()
+            i_dsc = my_dice(dec_bin.ravel(), self.labels.ravel()-1)
 
         optimizer = torch.optim.Adam(
-            filter(lambda p: p.requires_grad, dbm_model.parameters()),
+            filter(lambda p: p.requires_grad, img_model.parameters()),
             lr=1.2
         )
         epochs=50
@@ -554,10 +595,6 @@ class PointExplorer:
             c_weight[1],
             c_weight[0]
         )
-        criterion = torch.nn.CrossEntropyLoss(weight=c_weight)
-        # criterion = torch.nn.CrossEntropyLoss()
-        # criterion   = torch.nn.BCEWithLogitsLoss(weight=sample_weight)
-
         criterion = DiceLoss(weight=c_weight)
 
         train_ds = torch.utils.data.TensorDataset(inp, t_label)
@@ -569,23 +606,29 @@ class PointExplorer:
         tr_loss = []
         acc_log = []
 
-        all_preds = None
-        all_labels = None
+        img_model.train()
         for epoch in range(epochs):
 
+            all_preds = None
+            all_labels = None
             running_loss = 0.0
             for i, data in enumerate(train_dl, 0):
                 inputs, labels = data
 
                 optimizer.zero_grad()
 
-                tmp = dbm_model(inputs.cuda())
+                tmp = img_model(inputs.cuda())
                 tmp = torch.relu(tmp)
+                # if layer>2:
+                #     tmp = torch.nn.functional.avg_pool2d(tmp, kernel_size=3, stride=2, padding=0)
+
+                #     tmp = maybe_resize(tmp, (1,1))
 
                 tmp = torch_img_dec(tmp)
                 dec_p = tmp.squeeze(-1).squeeze(-1)
                 dec_bin = dec_p.clone()
-
+                
+    
                 loss = criterion(dec_p, labels.int().cuda()) #cross entropy
 
                 loss.backward()
@@ -609,28 +652,42 @@ class PointExplorer:
             # break
         
         co,ci,k,_ = img_model.weight.shape
+        co,a,_,_  = dbm_model.weight.shape
 
         with torch.no_grad():
+            # new_weight = (
+            #     dbm_model.weight
+            #     .permute(0,2,3,1)
+            #     .reshape((co,k,k,ci))
+            #     .permute(0,3,1,2)
+            # )
             new_weight = (
-                dbm_model.weight
+                img_model.weight
                 .permute(0,2,3,1)
-                .reshape((co,k,k,ci))
-                .permute(0,3,1,2)
+                .reshape(co,a,1,1)
             )
             
-            img_model.weight.copy_(new_weight)
-            img_model.bias.copy_(dbm_model.bias.reshape(img_model.bias.shape))
+            dbm_model.weight.copy_(new_weight)
+            dbm_model.bias.copy_(img_model.bias.reshape(dbm_model.bias.shape))
 
-        self.axs_loss[p_count].plot(tr_loss)
-        ax_acc = self.axs_loss[p_count].twinx()
+        self.axs_loss[layer-1][p_count].plot(tr_loss)
+        ax_acc = self.axs_loss[layer-1][p_count].twinx()
         ax_acc.plot(acc_log, c='orange')
 
-        self.axs_loss[p_count].set_ylabel("loss")
+        self.axs_loss[layer-1][p_count].set_ylabel("loss")
         ax_acc.set_ylabel("dsc", color="orange")
 
         ax_acc.set_title(f"i f dice: {i_dsc:.3f} x {running_dsc:.3f}")
+        self.torch_img_model.cpu()
+        self.torch_img_dec.cpu()
+        img_model.cpu()
+        torch_img_dec.cpu()
+        img_model.eval()
+        img_model.weight.requires_grad = False
+        img_model.bias.requires_grad = False
 
     def create_and_tune_l(self, p_count, layer=2):
+        print("create and tune", p_count, layer)
         temp_selected_centers = []
 
         patches_dict = {"1":self.patches, 
@@ -683,6 +740,9 @@ class PointExplorer:
 
             act3 = torch.nn.functional.avg_pool2d(act3, kernel_size=3, stride=2, padding=0)
             print("acts3 after stride", act3.shape)
+
+            act3 = maybe_resize(act3, (3,3))
+            print("acts3 after resize", act3.shape)
             
             act3 = act3.detach().numpy().reshape(self.Npatches,-1)
 
@@ -765,7 +825,7 @@ class PointExplorer:
 
         self.models[f"layer_{layer}"] = torch_img_model, torch_dbm_model, torch_img_dec
 
-        # self.tune_model(p_count, layer=layer)
+        self.tune_model(p_count, layer=layer)
         #PAREI AQUI! antes de continuar veja se funcionou o refuge e gbm2d
 
 
@@ -875,7 +935,7 @@ class PointExplorer:
         self.create_and_tune(p_count, layer=1)
 
         self.create_and_tune_l(p_count, layer=2)
-        # self.create_and_tune_l(p_count, layer=3)
+        self.create_and_tune_l(p_count, layer=3)
 
         r_patches2 = torch.tensor(self.patches_l2.reshape(self.Npatches, 5, 5, self.c_size)).permute(0,3,1,2)
         r_patches3 = torch.tensor(self.patches_l3.reshape(self.Npatches, 9, 9, self.c_size)).permute(0,3,1,2)
@@ -1096,8 +1156,13 @@ class PointExplorer:
     def run_model(self, p_count):
 
         self.torch_img_model.cuda()
+        self.models["layer_2"][0].cuda()
+        self.models["layer_3"][0].cuda()
         
-        mean_dice = 0.0
+        
+        mean_dice_l1 = 0.
+        mean_dice_l2 = 0.
+        mean_dice_l3 = 0.
         mean_fdice = 0.0
         Nims = len(self.gt_imgs)
         for i, sample  in enumerate(zip(self.allimgs, self.all_limgs, self.gt_imgs)):
@@ -1109,33 +1174,44 @@ class PointExplorer:
 
                 res = maybe_resize(res, img_t.shape)
 
+                sal_l1 = self.torch_img_dec(res.float())#[0,0]
 
-                sal = self.torch_img_dec(res.float())#[0,0]
-                # sal[sal<0]=0 #relu
-                sal = torch.nn.functional.softmax(sal, dim=1)
-                sal = sal.argmax(axis=1)[0]
+                res = self.models["layer_2"][0](res)
+                res[res<=0]=0 # relu
+                res = maybe_resize(res, img_t.shape)
+                sal_l2 = self.torch_img_dec(res.float())#[0,0]
 
-                sal = sal.detach().cpu().numpy()
-                # thold = threshold_otsu(sal)
-                # thold=0
-                # mask = sal>thold
-                # sal[mask==False] = 0.0
-                # sal[mask] = 1.0
+                res = torch.nn.functional.avg_pool2d(res, kernel_size=3, stride=2, padding=0)
+                res = self.models["layer_3"][0](res)
+                res[res<=0]=0 # relu
+                res = maybe_resize(res, img_t.shape)
+                sal_l3 = self.torch_img_dec(res.float())#[0,0]
 
-                #decode
-                # sal = self.decode_by_ldecoder(res, img.shape[0:2],torch.tensor(kernel_labels).cuda())
+                sal_l1 = torch.nn.functional.softmax(sal_l1, dim=1)
+                sal_l2 = torch.nn.functional.softmax(sal_l2, dim=1)
+                sal_l3 = torch.nn.functional.softmax(sal_l3, dim=1)
+                sal_l1 = sal_l1.argmax(axis=1)[0]
+                sal_l2 = sal_l2.argmax(axis=1)[0]
+                sal_l3 = sal_l3.argmax(axis=1)[0]
+                sal_l1 = sal_l1.detach().cpu().numpy()
+                sal_l2 = sal_l2.detach().cpu().numpy()
+                sal_l3 = sal_l3.detach().cpu().numpy()
 
-                dice = my_dice(sal,gt_img)
-
-                mean_dice += dice/Nims
 
                 if self.dataset == "schisto":
-                    filter_component_by_area(sal, area_range=[1000,9000])
-                    dice = my_dice(sal,gt_img)
+                    filter_component_by_area(sal_l1, area_range=[1000,9000])
+                    filter_component_by_area(sal_l2, area_range=[1000,9000])
+                    filter_component_by_area(sal_l3, area_range=[1000,9000])
+                    
+                
+                dice = my_dice(sal_l1,gt_img)
+                mean_dice_l1 += dice/Nims
+                mean_dice_l2 += my_dice(sal_l2, gt_img)/Nims
+                mean_dice_l3 += my_dice(sal_l3, gt_img)/Nims
 
-                    mean_dice += dice/Nims
-
-        self.img_dice = mean_dice
+        self.img_dice_l1 = mean_dice_l1
+        self.img_dice_l2 = mean_dice_l2
+        self.img_dice_l3 = mean_dice_l3
 
 
     def get_filters_max_act(self, activ, f_class):
@@ -1196,19 +1272,19 @@ if __name__ == "__main__":
 
     exps = [
         ["fish", [[0.75759, 0.49084, 1],[0.23558, 0.45938, 0]], "exp1"],
-        # ["fish", [[0.72743, 0.50071, 1],[0.20879, 0.45508, 0], [0.33581, 0.56748, 0]], "exp2"],
+        ["fish", [[0.72743, 0.50071, 1],[0.20879, 0.45508, 0], [0.33581, 0.56748, 0]], "exp2"],
 
-        # ["plants", [[0.81941, 0.51732, 1],[0.44189, 0.23074, 0],[0.43978, 0.76015, 0]], "exp1"],
+        ["plants", [[0.81941, 0.51732, 1],[0.44189, 0.23074, 0],[0.43978, 0.76015, 0]], "exp1"],
         # ["plants", [[0.80992, 0.52788, 1],[0.44295, 0.29258, 0]], "exp2"],
 
-        # ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0],[0.15792, 0.69403, 0],[0.15603, 0.64048, 0]], "exp1"],
+        ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0],[0.15792, 0.69403, 0],[0.15603, 0.64048, 0]], "exp1"],
         # ["schisto", [[0.91970, 0.57394, 1],[0.13139, 0.25749, 0]], "exp2"],
 
-        # ["gbm2d", [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]], "exp1"],
+        ["gbm2d", [[0.60517, 0.20093, 1],[0.03700, 0.43120, 0],[0.40978, 0.88813, 0]], "exp1"],
         # ["gbm2d", [[0.53588, 0.24590, 1],[0.02453, 0.74602, 0]], "exp2"],
 
         # ["refuge", [[0.21892, 0.04493, 1],[0.42581, 0.62565, 0],[0.12181, 0.81065, 0]], "exp1"],
-        # ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
+        ["refuge", [[0.31604, 0.05045, 1],[0.73615, 0.51441, 0]], "exp2"]
 
     ]
 
@@ -1216,7 +1292,7 @@ if __name__ == "__main__":
 
     for mark_norm in [False]:
         for patches in [True]:
-            for tune_bias in [False,True]:
+            for tune_bias in [True]:
                 for tune_filters in [False]:
                     for e in exps:
                         dataset = e[0]
