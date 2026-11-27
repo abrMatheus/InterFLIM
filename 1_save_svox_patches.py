@@ -64,6 +64,7 @@ if __name__ == "__main__":
     for n_svox in [25]:#50
         for kernel_size in [3,5,9]:
 
-            for dataset in ['plants','schisto','refuge', 'fish', 'gbm2d', 'mass_building']:
+            for dataset in ['plants','schisto','refuge', 'fish', 'gbm2d']:
+                
                 print(f"Getting patches from {dataset} {split} {n_svox} {kernel_size}")
                 gen_patches(dataset, split, n_svox, kernel_size, strides)

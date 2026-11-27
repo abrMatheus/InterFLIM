@@ -2,31 +2,70 @@ import torch
 
 import numpy as np
 from src.nnp import NNP, NNPInv
-from appa import appa as appa
+# from appa import appa as appa
 import matplotlib.pyplot as plt
 import os
 from skimage.draw import disk
 
-from src.functs import read_image, min_max_norm
+from src.functs import read_image
 from skimage.color import rgb2lab, gray2rgb
 from src.flim_tools import my_patchify
 
 import pandas as pd
 import time
 
+from sklearn.manifold import TSNE
+
 from matplotlib.widgets import Button
 from dataclasses import dataclass
 import tkinter as tk
 from tkinter.simpledialog import askstring
 
-from sklearn.metrics.pairwise import manhattan_distances, euclidean_distances, cosine_distances
+from sklearn.metrics.pairwise import manhattan_distances, euclidean_distances
 
 from CONFIG import config
 
-from skimage.filters import threshold_otsu
+class DiceLoss(torch.nn.Module):
+    """Dice Loss PyTorch
+        Created by: Zhang Shuai
+        Email: shuaizzz666@gmail.com
+        dice_loss = 1 - 2*p*t / (p^2 + t^2). p and t represent predict and target.
+    Args:
+        weight: An array of shape [C,]
+        predict: A float32 tensor of shape [N, C, *], for Semantic segmentation task is [N, C, H, W]
+        target: A int64 tensor of shape [N, *], for Semantic segmentation task is [N, H, W]
+    Return:
+        diceloss
+    """
+    def __init__(self, weight=None):
+        super(DiceLoss, self).__init__()
+        if weight is not None:
+            weight = torch.Tensor(weight)
+            self.weight = weight / torch.sum(weight) # Normalized weight
+        self.smooth = 1e-5
 
-from src.functs import save_marker
+    def forward(self, predict, target):
+        N, C = predict.size()[:2]
+        predict = predict.view(N, C, -1) # (N, C, *)
+        target = target.view(N, 1, -1) # (N, 1, *)
 
+        predict = torch.nn.functional.softmax(predict, dim=1) # (N, C, *) ==> (N, C, *)
+        ## convert target(N, 1, *) into one hot vector (N, C, *)
+        target_onehot = torch.zeros(predict.size()).cuda()  # (N, 1, *) ==> (N, C, *)
+        target_onehot.scatter_(1, target, 1)  # (N, C, *)
+
+        intersection = torch.sum(predict * target_onehot, dim=2)  # (N, C)
+        union = torch.sum(predict.pow(2), dim=2) + torch.sum(target_onehot, dim=2)  # (N, C)
+        ## p^2 + t^2 >= 2*p*t, target_onehot^2 == target_onehot
+        dice_coef = (2 * intersection + self.smooth) / (union + self.smooth)  # (N, C)
+
+        if hasattr(self, 'weight'):
+            if self.weight.type() != predict.type():
+                self.weight = self.weight.type_as(predict)
+                dice_coef = dice_coef * self.weight * C  # (N, C)
+        dice_loss = 1 - torch.mean(dice_coef)  # 1
+
+        return dice_loss
 
 
 from skimage import io, measure
@@ -50,12 +89,6 @@ def filter_component_by_area(saliency, area_range=[2500,10000]):
             saliency[sal_components_image == c_] = 0
 
 
-
-@dataclass
-class SelectedPoint:
-    x: float
-    y: float
-    label: str
 
 
 def normalize_patch(in_patches, ref_vec):
@@ -182,7 +215,6 @@ def get_best_act(all_imgs, all_limgs,imfolder,imlist, centers, mdata, sdata, k_s
             # break
             # if i>10:
                 # break
-    print(best_act_v)
     end = time.time()
     dur = end-start
     ratio=dur/i
@@ -215,7 +247,8 @@ def maybe_resize(x, shape):
     return x
 
 class PointExplorer:
-    def __init__(self, dataset, k_size=3, n_svox=25, split=1, use_appa=True, mark_norm=False, use_patch=False):
+    def __init__(self, dataset, k_size=3, n_svox=25, split=1, use_appa=False, mark_norm=False, use_patch=False,
+                 tune_filters=False, tune_bias=False):
         self.dataset = dataset
         self.k_size  = k_size
         self.n_svox  = n_svox
@@ -224,6 +257,9 @@ class PointExplorer:
         self.use_appa=use_appa
         self.mark_norm=mark_norm
         self.use_patch=use_patch
+
+        self.tune_filters=tune_filters
+        self.tune_bias   =tune_bias
 
 
         ################ trained files
@@ -244,6 +280,7 @@ class PointExplorer:
         self.current_marker = None
         self.selected_centers = None
         self.markers = []
+        self.kernel_labels = []
 
 
         self.torch_img_model = None
@@ -251,33 +288,62 @@ class PointExplorer:
         self.torch_img_dec = None
         self.dbm_nd = None
         self.dbm_2d = None
+        self.prev_wrong_mask = None
 
 
-        self.fig = plt.figure(figsize=(20,7))
+        self.fig = plt.figure(figsize=(20,7), constrained_layout=True)
 
         self.fig.subplots_adjust(wspace=0.05, hspace=0.1)
-        gs = self.fig.add_gridspec(2,3)
+        gs = self.fig.add_gridspec(2,4)
         self.ax_proj = self.fig.add_subplot(gs[:, 0])
-        self.ax_act     = self.fig.add_subplot(gs[0, 1])
-        self.ax_dbm     = self.fig.add_subplot(gs[1, 1])
-        self.ax_Iact  = self.fig.add_subplot(gs[0, 2])
-        self.ax_I  = self.fig.add_subplot(gs[1, 2])
+        self.ax_act     = self.fig.add_subplot(gs[0, 2])
+        self.ax_dbm     = self.fig.add_subplot(gs[1, 2])
+        self.ax_Iact  = self.fig.add_subplot(gs[1, 1])
+        self.ax_I  = self.fig.add_subplot(gs[0, 1])
 
-        self.ax_proj.set_title("proj. (click here)")
-        self.ax_act.set_title("actv")
-        self.ax_dbm.set_title("actv")
-        self.ax_Iact.set_title("act. img")
-        self.ax_I.set_title("highest act.")
+        self.ax_conf  = self.fig.add_subplot(gs[0, 3])
+
 
         self.fig.canvas.mpl_connect('button_press_event', self.on_click)
-        # self.fig.canvas.mpl_connect('pick_event', self.onpick3) #TODO: select exact point
+        self.fig.canvas.mpl_connect('key_press_event', self.on_key)
 
         # Done button
-        ax_button = plt.axes([0.82, 0.02, 0.12, 0.05])
+        ax_button = plt.axes([0.20, 0.02, 0.06, 0.05])
         self.done_button = Button(ax_button, "Done")
         self.done_button.on_clicked(self.finish)
 
+
+        ax_button = plt.axes([0.75, 0.02, 0.06, 0.05])
+        self.done_button = Button(ax_button, "Plot L2")
+        self.done_button.on_clicked(self.plot_l2)
+
         self.prepare_data()
+
+        self.c_size = self.patches.shape[1]
+        self.c_size = int(self.c_size/(self.k_size*self.k_size))
+        self.Npatches = self.patches.shape[0]
+
+
+
+    def set_axs_aspect_all(self):
+        self.set_axs_aspect_ticks(self.ax_act)
+        self.set_axs_aspect_ticks(self.ax_dbm)
+        self.set_axs_aspect_ticks(self.ax_Iact)
+        self.set_axs_aspect_ticks(self.ax_I)
+        self.set_axs_aspect_ticks(self.ax_proj)
+        self.set_axs_aspect_ticks(self.ax_conf)
+        
+        self.ax_proj.set_title("proj. Left drag: Draw | Right click: Erase | C: Clear")
+        self.ax_act.set_title("Similarity Map")
+        self.ax_dbm.set_title("Decision Map")
+        self.ax_Iact.set_title("Similar patch/img")
+        self.ax_I.set_title("Saliency map")
+        self.ax_conf.set_title("Winning filter (c=class, o=diff)")
+
+    def set_axs_aspect_ticks(self, ax):
+        ax.set_box_aspect(1)
+        ax.set_xticks([])
+        ax.set_yticks([])
     
     def prepare_data(self):
         exp_folder_nnp = f"exps_nni/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}"
@@ -303,9 +369,6 @@ class PointExplorer:
         self.mdata = self.patches.mean(0, keepdims=True)
         self.sdata = self.patches.std(0, keepdims=True)
 
-        print("eman", self.mdata)
-        print("patches[0]", self.patches[0])
-
         if self.use_appa:
             self.p_model  = appa.APPA(self.patches.shape[1],2)
             self.inv_model = NNPInv(2, self.patches.shape[1])
@@ -314,7 +377,7 @@ class PointExplorer:
             self.inv_model.load_state_dict(appa_inv_dict)
         
         else:
-            # self.p_model = NNP(self.patches.shape[1],2)
+            self.p_model = NNP(self.patches.shape[1],2)
             self.inv_model = NNPInv(2, self.patches.shape[1])
 
             self.p_model.load_state_dict(nn_dict)
@@ -324,20 +387,20 @@ class PointExplorer:
 
         self.z_patches = normalize_patch(self.patches, self.patches)
 
-        self.x_emb_predic   = self.p_model.predict_no_grad(self.z_patches).detach().numpy()
+        self.x_emb_predic   = self.p_model.predict_no_grad(self.z_patches).detach().cpu().numpy()
 
         self.ax_proj.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=3, picker=True)
-
+        self.set_axs_aspect_all()
 
         # dbm
         Npoints=51
         s_x = np.linspace(0, 1, Npoints)
         s_y = np.linspace(0, 1, Npoints)
         # full coordinate arrays
-        xx, yy = np.meshgrid(s_x, s_y)
+        self.xx, self.yy = np.meshgrid(s_x, s_y)
         self.dbm_nd = torch.zeros((1,Npoints, Npoints, self.z_patches.shape[1]))
 
-        self.mesh_2d = np.concatenate((xx.reshape(Npoints,Npoints,1), yy.reshape(Npoints,Npoints,1)), axis=2)
+        self.mesh_2d = np.concatenate((self.xx.reshape(Npoints,Npoints,1), self.yy.reshape(Npoints,Npoints,1)), axis=2)
         for i in range(0,Npoints):
             for j in range(0,Npoints):
                 x,y = self.mesh_2d[i,j]
@@ -345,21 +408,102 @@ class PointExplorer:
                 click_2d = np.array([x,y]).reshape(1,2)
                 click_nd = self.inv_model.predict(click_2d)
                 z_click_nd = inverse_min_max(click_nd ,self.z_patches)
-                if self.use_patch:
-                    z_click_nd = inverse_norm(z_click_nd, self.patches)
+                z_click_nd = inverse_norm(z_click_nd, self.patches)
                 self.dbm_nd[0,i,j,:] = torch.tensor(z_click_nd[0,:]) #todo: otimizar isso, conversao torch-np-torch
 
         self.dbm_nd = self.dbm_nd.permute(0,3,1,2).float().cuda()
 
+        self.patch_1cycle = self.inv_model.predict(self.x_emb_predic)
+        self.patch_1cycle = inverse_min_max(self.patch_1cycle ,self.z_patches)
+        self.patch_1cycle = inverse_norm(self.patch_1cycle, self.patches)
+
+
+    def on_key(self, event):
+        if event.key == 'c':
+            if len(self.selected_points)==0:
+                return
+
+            self.ax_proj.clear()
+            self.ax_act.clear()
+            self.ax_Iact.clear()
+            self.ax_I.clear()
+            self.ax_dbm.clear()
+            self.ax_conf.clear()
+
+            self.ax_proj.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=3, picker=True)
+            self.set_axs_aspect_all()
+
+            del self.torch_dbm_model
+            del self.torch_img_dec
+            del self.torch_img_model
+            del self.selected_centers
+
+            self.selected_points = []
+            self.current_marker = None
+            self.selected_centers = None
+            self.markers = []
+            self.kernel_labels = []
+    
+    
+            self.torch_img_model = None
+            self.torch_dbm_model = None
+            self.torch_img_dec = None
+            self.prev_wrong_mask = None
+
+            self.fig.canvas.draw_idle()
+
+    def delete_closest(self, x,y):
+        if len(self.selected_points)==0:
+            return
+        t = np.array([[x,y,-1]])
+        s2 = np.array(self.selected_points).reshape(-1,3)
+        d=euclidean_distances(s2[:,:2], t[:,:2])
+        min_dist = np.argmin(d)
+
+        _ = self.selected_points.pop(min_dist)
+
+        self.selected_centers = np.delete(self.selected_centers, min_dist, axis=0)
+
+        self.ax_proj.clear()
+        self.ax_act.clear()
+        self.ax_Iact.clear()
+        self.ax_I.clear()
+        self.ax_dbm.clear()
+        self.ax_conf.clear()
+
+        self.ax_proj.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', vmin=1, vmax=10, alpha=1.0, s=3, picker=True)
+
+        for i,p in enumerate(self.selected_points, start=1):
+            self.ax_proj.scatter(p[0], p[1], color=["red","green"][int(p[2])], s=50, marker="*")
+            self.ax_proj.text(
+                p[0]+0.005, p[1]+0.005, p[2],
+                fontsize=15,
+                color=["red","green"][int(p[2])]
+            )
+    
+        self.update_models() #update torch and dbm models based centers and labels
+        
+        self.show_updated_dbm()
+
+        self.set_axs_aspect_all()
+
+
+
+    
 
     def on_click(self, event):
         if event.inaxes != self.ax_proj:
             return
-        if event.button !=1 :
+        if event.button !=1 and event.button !=3  :
             return
-        
+
         x = event.xdata
         y = event.ydata
+        
+        if event.button ==3: #right click
+            self.delete_closest(x,y)
+            return
+        
         print(f"x,y = [{x:.2f}, {y:.2f}]")
 
         click_2d = np.array([event.xdata,event.ydata]).reshape(1,2)
@@ -367,6 +511,8 @@ class PointExplorer:
         self.ax_act.clear()
         self.ax_Iact.clear()
         self.ax_I.clear()
+        self.ax_dbm.clear()
+        self.ax_conf.clear()
         
 
         if self.current_marker is not None:
@@ -380,9 +526,6 @@ class PointExplorer:
         self.inv_model.eval()
         click_nd = self.inv_model.predict(click_2d)
         z_click_nd = inverse_min_max(click_nd ,self.z_patches)
-        acts = np.matmul(self.z_patches, z_click_nd.transpose()).reshape(-1)
-        print("Acts min max ", acts.min(), acts.max())
-        acts[acts<0]=0
 
         
 
@@ -390,50 +533,33 @@ class PointExplorer:
         center = z_click_nd
         best_a, best_I, b_name, best_coord, best_vector = get_best_act(self.allimgs, self.all_limgs,self.imfolder, self.imlist, center, self.mdata, self.sdata, self.k_size, n_filter)
 
-        best_vector = inverse_norm(best_vector, self.patches)
 
         if self.use_patch:
             center = best_vector.reshape(1,-1).copy()
-
-        if self.selected_centers is None:
-            tmp_centers = center
-            tmean = np.zeros((1,tmp_centers.shape[1]))
-            tstd  = np.ones((1,tmp_centers.shape[1]))
         else:
-            tmp_centers = np.concatenate((self.selected_centers, center), axis=0)    
-            tstd  = tmp_centers.std(0)
-            tmean = tmp_centers.mean(0)
+            center = inverse_norm(center, self.patches)
 
-
-        if self.use_patch:
-            if self.mark_norm:
-                print("mean", tmean)
-                print("std", tstd)
-                tmp_center = (center-tmean)/(tstd*tstd+0.001)
-                bias = np.matmul(tmean, tmp_center.transpose())[0]
-                print("bias", bias)
-                acts = np.matmul(self.patches, tmp_center.transpose()).reshape(-1) - bias
-            else:
-                tmp_center = (center-self.mdata)/(self.sdata*self.sdata+0.001)
-                bias = np.matmul(self.mdata, tmp_center.transpose())[0]
-                acts = np.matmul(self.patches, tmp_center.transpose()).reshape(-1) - bias
-            # acts = acts-bias
-            acts[acts<0]=0
         if self.mark_norm:
-            print("hereeeeeeeeeeeeeeeeeeeeeeeeeeee - not patch yes marknorm")
-            tmp_center = (z_click_nd-tmean)/(tstd*tstd+0.001)
-            bias       = np.matmul(tmean, tmp_center.T)[0]
-            acts       = np.matmul(self.z_patches, tmp_center.T)
-            acts = acts-bias
-            acts[acts<0]=0
+            if self.selected_centers is None:
+                tmp_centers = center
+                tmean = np.zeros((1,tmp_centers.shape[1]))
+                tstd  = np.ones((1,tmp_centers.shape[1]))
+            else:
+                tmp_centers = np.concatenate((self.selected_centers, center), axis=0)    
+                tstd  = tmp_centers.std(0)
+                tmean = tmp_centers.mean(0)
+        else:
+            tmean = self.mdata.reshape(1,-1)
+            tstd  = self.sdata.reshape(1,-1)
+
+
+        tmp_center = (center-tmean)/(tstd*tstd+0.001)
+        bias = np.matmul(tmean, tmp_center.transpose())[0]
+        acts = np.matmul(self.patches, tmp_center.transpose()).reshape(-1) - bias
+        acts[acts<0]=0
 
 
         self.ax_act.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=acts, cmap='magma', alpha=1.0, s=3)
-        # caso queira mostrar act do patch
-        # acts = np.matmul(self.z_patches, best_vector.T).reshape(-1)
-        # acts[acts<0]=0
-        # self.ax_dbm.clear()
-        # self.ax_dbm.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=acts, cmap='magma', alpha=1.0, s=3)
         
         self.ax_Iact.set_title(b_name)
         self.ax_Iact.imshow(best_a, cmap="magma")
@@ -453,12 +579,8 @@ class PointExplorer:
 
 
         self.ax_I.imshow(best_I)
-        self.ax_act.set_title("actv")
-        self.ax_Iact.set_title("act. img")
-        self.ax_I.set_title("highest act.")
 
-        # self.fig.canvas.draw_idle()
-        # plt.pause(0.05)
+        self.set_axs_aspect_all()
 
         self.fig.canvas.draw()      # force immediate redraw
         self.fig.canvas.flush_events()
@@ -476,7 +598,6 @@ class PointExplorer:
 
         if label is None:
             self.ax_act.clear()
-            self.ax_dbm.clear()
             self.ax_Iact.clear()
             self.ax_I.clear()
 
@@ -485,8 +606,9 @@ class PointExplorer:
 
         # Store point
         self.selected_points.append(
-            SelectedPoint(x=x, y=y, label=label)
+            [x,y,label]
         )
+        self.kernel_labels.append(int(label))
 
         if self.selected_centers is None:
             self.selected_centers = center
@@ -506,51 +628,134 @@ class PointExplorer:
         # update model
         self.update_models() #update torch and dbm models based centers and labels
 
-        print(self.dbm_nd.dtype, self.dbm_nd.shape, self.torch_dbm_model)
-        print(self.torch_img_dec)
+        # print(self.dbm_nd.dtype, self.dbm_nd.shape, self.torch_dbm_model)
+        # print(self.torch_img_dec)
 
-        self.torch_dbm_model.cuda()
-        self.torch_dbm_model.eval()
-        self.torch_img_dec.cuda()
-        self.torch_img_dec.eval()
-        tmp = self.torch_dbm_model(self.dbm_nd)
-        print("out models", tmp.shape)
-        tmp[tmp<0]=0 #RELU
-        tmp = self.torch_img_dec(tmp)
-        print("out models", tmp.shape)
-        tmp[tmp<0]=0 #RELU
+        self.show_updated_dbm()
 
-        dec = tmp.detach().cpu().numpy()[0,0]
-
-        print("DECS min max ", dec.min(), dec.max())
-
-        # dec=dec/(np.abs(dec.max())+0.01) # decoder retorna valores entre 0,255 e nao binarios
-        # dec = (dec - dec.min())/(dec.max() - dec.min() + 0.001)
-        thold = threshold_otsu(dec)
-        print("thold", thold)
-        mask = dec>thold
-        dec[mask==False] = 0.0
-        dec[mask==True] = 1.0
-
-        # print("DECS min max ", dec.min(), dec.max())
-
-        self.ax_dbm.clear()
-
-        self.ax_dbm.imshow(dec, cmap="tab10", extent=[0, 1, 0, 1], origin='lower', alpha=0.2, vmax=9, vmin=0)
-
-        # todo: show a dice score
-        # self.ax_dbm.imshow(dec, cmap="tab10", extent=[0, 1, 0, 1], origin='lower', vmin=0, vmax=9, alpha=0.2)
-        
-
-
-        print(np.unique(dec), np.unique(self.labels))
-
-        self.ax_dbm.scatter(self.x_emb_predic[:,0],self.x_emb_predic[:,1], c=self.labels, cmap='tab10', alpha=1.0, s=1, vmin=1, vmax=10)
-
+        self.set_axs_aspect_all()
 
 
         self.fig.canvas.draw_idle()
 
+    def show_updated_dbm(self):
+        self.torch_dbm_model.cuda()
+        self.torch_dbm_model.eval()
+        self.torch_img_dec.cuda()
+        self.torch_img_dec.eval()
+        
+
+        # todo: show a dice score
+        if self.use_patch:
+            inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
+        else:
+            inp = torch.tensor(np.expand_dims(np.expand_dims(self.patch_1cycle, 2),3)).float()
+
+
+        tmp = self.torch_dbm_model(inp.cuda())
+        acts = torch.relu(tmp)
+
+        tmp = self.torch_img_dec(acts)
+        tmp = tmp.squeeze(-1).squeeze(-1)
+        tmp = torch.nn.functional.softmax(tmp, dim=1)
+        dec_p = tmp.argmax(axis=1).detach().cpu().numpy()
+
+        #dbm -
+        tmp = self.torch_dbm_model(self.dbm_nd)
+        tmp = torch.relu(tmp)
+        tmp = self.torch_img_dec(tmp)
+        tmp = torch.nn.functional.softmax(tmp, dim=1)
+        tmp = tmp.argmax(axis=1)
+        dec_dbm = tmp.detach().cpu().numpy()[0]
+
+        #show dbm
+        self.ax_dbm.imshow(dec_dbm, cmap="tab10", extent=[0, 1, 0, 1], origin='lower', alpha=0.2, vmax=9, vmin=0)
+
+
+        t_label = self.labels.ravel()-1
+
+        wrong_mask = dec_p!=t_label
+        corr_mask  = wrong_mask==False
+
+        if self.prev_wrong_mask is None:
+            c_emb = self.x_emb_predic[wrong_mask==False]
+            w_emb = self.x_emb_predic[wrong_mask]
+            self.ax_dbm.scatter(c_emb[:,0],c_emb[:,1], c=self.labels[wrong_mask==False], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
+
+            self.ax_dbm.scatter(w_emb[:,0],w_emb[:,1], c=self.labels[wrong_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+        else:
+            now_corr_mask   = self.prev_wrong_mask*(wrong_mask==False)
+            now_wrong_mask  = (self.prev_wrong_mask==False)*(wrong_mask) 
+
+            wrong_wrong_m   = self.prev_wrong_mask*wrong_mask
+
+            corr_corr_m     = (self.prev_wrong_mask==False) * (wrong_mask==False)
+
+            nc_emb = self.x_emb_predic[now_corr_mask]
+            nw_emb = self.x_emb_predic[now_wrong_mask]
+            c_emb = self.x_emb_predic[corr_corr_m]
+            w_emb = self.x_emb_predic[wrong_wrong_m]
+
+
+            self.ax_dbm.scatter(c_emb[:,0],c_emb[:,1], c=self.labels[corr_corr_m], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10)
+            self.ax_dbm.scatter(w_emb[:,0],w_emb[:,1], c=self.labels[wrong_wrong_m], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="black")
+
+            self.ax_dbm.scatter(nw_emb[:,0],nw_emb[:,1], c=self.labels[now_wrong_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="red")
+            self.ax_dbm.scatter(nc_emb[:,0],nc_emb[:,1], c=self.labels[now_corr_mask], cmap='tab10', alpha=1.0, s=2, vmin=1, vmax=10, edgecolor="green")
+
+
+        self.prev_wrong_mask = wrong_mask.copy()
+
+        # dice = my_dice(dec_p.ravel(),t_label)
+        
+        # self.ax_dbm.set_xlabel(f"dice {dice:.3f}")
+
+
+        #conf
+
+        acts = acts.detach().cpu().numpy()[:,:,0,0]
+        _, max_class = self.get_filters_max_act(acts, self.kernel_labels)
+
+        if not 0 in self.kernel_labels: #only fg kernels
+            max_act = np.max(acts, axis=1)
+            norm_max_a = max_act/max_act.max()
+            diff_win = norm_max_a
+        elif not 1 in self.kernel_labels: #only bg kernels
+            max_act = np.max(acts, axis=1)
+            norm_max_a = max_act/max_act.max()
+            diff_win = norm_max_a*-1
+
+        else:
+            np_klabel = np.array(self.kernel_labels)
+            mask = np_klabel ==1
+            norm_acts = acts/acts.max()
+            a_fg = norm_acts[:,np_klabel==1]
+            a_bg = norm_acts[:,np_klabel==0]
+            max_fg = np.max(a_fg, axis=1, keepdims=True)
+            max_bg = np.max(a_bg, axis=1, keepdims=True)
+            conc = np.concatenate((max_bg, max_fg), axis=1)
+            asort = np.argsort(-conc, axis=1)
+
+            sorted = conc[np.arange(conc.shape[0])[:,None], asort]
+
+            diff_win = sorted[:,0] - sorted[:,1]
+
+            w = asort[:,0] - asort[:,1] # 1 for fg and -1 for bg
+
+            diff_win *=w
+
+        self.ax_conf.contour(self.xx, self.yy, dec_dbm, colors='k', linewidths=0.13)
+        self.ax_conf.scatter(self.x_emb_predic[corr_mask,0],self.x_emb_predic[corr_mask,1], c=max_class[corr_mask], cmap="tab10", vmin=0, vmax=9, alpha=abs(diff_win)[corr_mask], s=3.0)
+        self.ax_conf.scatter(self.x_emb_predic[wrong_mask,0],self.x_emb_predic[wrong_mask,1],facecolors=None, edgecolors="black" , s=1.0, alpha=abs(diff_win)[wrong_mask])
+
+    def get_filters_max_act(self, activ, f_class):
+        amax   = np.argmax(activ, axis=1)
+        max_a  = activ[np.arange(activ.shape[0]), amax]
+
+        f_class2 = np.array(f_class).reshape(-1)
+        mclass = f_class2[amax]
+
+        return max_a, mclass
 
     def update_models(self):
         f_size = self.selected_centers.shape[1]
@@ -558,42 +763,22 @@ class PointExplorer:
         o_size = self.selected_centers.shape[0]
 
 
-        if not self.use_patch:
-            if self.mark_norm:
+        if self.mark_norm:
+            if self.selected_centers.shape[0]==1:
+                use_mean = np.zeros((1,self.selected_centers.shape[1]))
+                use_std  = np.ones((1,self.selected_centers.shape[1]))
+            else:
                 use_mean = self.selected_centers.mean(0, keepdims=True)
                 use_std  = self.selected_centers.std(0, keepdims=True)
-                if self.selected_centers.shape[0] == 1:
-                    use_mean = np.zeros_like(use_mean)
-                    use_std  = np.ones_like(use_mean)
-                
-                kernels_dbm = (self.selected_centers - use_mean)/(use_std*use_std+1e-8)
-                bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0]
-            else:
-                kernels_dbm = self.selected_centers.copy()
-                bias_dbm    = np.ones((self.selected_centers.shape[0]))*0.0
-
-            kernels_img = kernels_dbm/(self.sdata+1e-8)
-            bias_img    = bias_dbm + np.matmul(self.mdata, kernels_img.T)[0]
         else:
-            if self.mark_norm:
-                use_mean = self.selected_centers.mean(0, keepdims=True) #nesse caso sao patches similares, TODO: criar at
-                use_std  = self.selected_centers.std(0, keepdims=True)
-                if self.selected_centers.shape[0] == 1:
-                    use_mean = np.zeros_like(use_mean)
-                    use_std  = np.ones_like(use_mean)
-            else:
-                use_mean = self.mdata
-                use_std  = self.sdata
+            use_mean = self.mdata.reshape(1,-1)
+            use_std  = self.sdata.reshape(1,-1)
 
-            print("dbm-img")
-            print("use_mean", use_mean)
-            print("use_std", use_std)
-            kernels_dbm = (self.selected_centers - use_mean)/(use_std*use_std+1e-8)
-            bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0]
+        kernels_dbm = (self.selected_centers - use_mean)/(use_std*use_std+1e-8)
+        bias_dbm    = np.matmul(use_mean, kernels_dbm.T)[0] + 1e-8
 
-            kernels_img = kernels_dbm.copy()
-            bias_img    = bias_dbm.copy()
-
+        kernels_img = kernels_dbm.copy()
+        bias_img    = bias_dbm.copy()
 
         if self.torch_img_model is not None:
             del self.torch_img_model
@@ -601,14 +786,9 @@ class PointExplorer:
             del self.torch_img_dec
             
         self.torch_img_model = torch.nn.Conv2d(in_channels=c_size, out_channels=o_size, kernel_size=self.k_size, stride=1, bias=True, padding=0)
-        self.torch_img_dec = torch.nn.Conv2d(in_channels=o_size, out_channels=1, kernel_size=1, stride=1, bias=False, padding=0)
+        self.torch_img_dec = torch.nn.Conv2d(in_channels=o_size, out_channels=2, kernel_size=1, stride=1, bias=False, padding=0)
         self.torch_dbm_model = torch.nn.Conv2d(in_channels=self.selected_centers.shape[1], out_channels=o_size, kernel_size=1, stride=1, bias=True, padding=0)
 
-
-
-        print("kernels_dbm shape", kernels_dbm.shape, kernels_img.shape, bias_dbm.shape, bias_img.shape)
-
-        # TODO: ver questao de 
 
         kernels_dbm = kernels_dbm.reshape(o_size,1,1,f_size).copy()
         kernels_dbm = torch.tensor(kernels_dbm).permute(0,3,1,2)
@@ -617,49 +797,153 @@ class PointExplorer:
         kernels_img = torch.tensor(kernels_img).permute(0,3,1,2)
 
 
-        self.torch_img_model.weight = torch.nn.Parameter(kernels_img)
-        self.torch_img_model.bias = torch.nn.Parameter(-torch.tensor(bias_img))
+        self.torch_img_model.weight = torch.nn.Parameter(kernels_img.float())
+        self.torch_img_model.bias = torch.nn.Parameter(-torch.tensor(bias_img).float())
 
         self.torch_dbm_model.weight = torch.nn.Parameter(kernels_dbm.float())
         self.torch_dbm_model.bias = torch.nn.Parameter(-torch.tensor(bias_dbm).float())
 
-        print("biaaas", self.torch_dbm_model.bias)
-        print("kernels", self.torch_img_model.weight, self.torch_dbm_model.weight.shape, self.torch_img_model.weight.shape)
 
         labels = []
         for i in range(o_size):
             l = self.markers[i][2]
             if l>0:
-                l= 1
+                l= [0,1]
             else:
-                l=-1
+                l= [1,0]
             labels.append(l)
+        labels = np.array(labels).transpose()
 
-
-        dec_weights = torch.nn.Parameter(torch.tensor(labels).reshape(1,o_size,1,1).float())
+        dec_weights = torch.nn.Parameter(torch.tensor(labels).reshape(2,o_size,1,1).float())
         self.torch_img_dec.weight = torch.nn.Parameter(dec_weights)
 
 
-        print(dec_weights)
+        self.tune_model()
+
+    def tune_model(self):
+
+        if self.tune_filters==False and self.tune_bias == False:
+            return
+
+        inp = torch.tensor(self.patch_1cycle.reshape(self.Npatches,3,3,self.c_size)).permute(0,3,1,2).float().cuda()
+
+        self.torch_img_model.cuda()
+        self.torch_img_dec.cuda()
+
+        self.torch_img_model.weight.requires_grad = self.tune_filters
+        self.torch_img_model.bias.requires_grad = self.tune_bias
+
+        t_label = torch.tensor(self.labels.ravel()-1).float()
+
+        ######
+        tmp = self.torch_img_model(inp)
+        tmp = torch.relu(tmp)
+        tmp = self.torch_img_dec(tmp.float())
+        dec_p = tmp.squeeze(-1).squeeze(-1)
+        dec_bin = torch.nn.functional.softmax(dec_p, dim=1)
+        dec_bin = dec_bin.argmax(axis=1).detach().cpu().numpy()
+        i_dsc = my_dice(dec_bin.ravel(), self.labels.ravel()-1)
+    
+
+        optimizer = torch.optim.Adam(
+            filter(lambda p: p.requires_grad, self.torch_img_model.parameters()),
+            lr=1.2
+        )
+        epochs=50
+        c_weight = torch.tensor([0.1, 1.0])
+
+        criterion = DiceLoss(weight=c_weight)
+        
+        train_ds = torch.utils.data.TensorDataset(inp, t_label)
+        train_dl = torch.utils.data.DataLoader(train_ds, batch_size=4098, shuffle=False)
+
+        for p in self.torch_img_dec.parameters():
+            p.requires_grad = False
+
+        tr_loss = []
+        acc_log = []
+
+        self.torch_img_model.train()
+        for epoch in range(epochs):
+
+            all_preds = None
+            all_labels = None
+            running_loss = 0.0
+            for i, data in enumerate(train_dl, 0):
+                inputs, labels = data
+
+                optimizer.zero_grad()
+
+                tmp = self.torch_img_model(inputs.cuda())
+                tmp = torch.relu(tmp)
+
+                tmp = self.torch_img_dec(tmp.float())
+                dec_p = tmp.squeeze(-1).squeeze(-1)
+                dec_bin = dec_p.clone()
+
+                loss = criterion(dec_p, labels.int().cuda())
+
+                loss.backward()
+                optimizer.step()
+                running_loss += loss.item()
+                
+                dec_bin = torch.nn.functional.softmax(dec_bin, dim=1)
+                dec_bin = dec_bin.argmax(axis=1)
+                if all_preds is None:
+                    all_preds  = dec_bin.detach().cpu().numpy().ravel()
+                    all_labels =  labels.detach().numpy().ravel()
+                else:
+                    all_preds = np.concatenate((all_preds,dec_bin.detach().cpu().numpy().ravel()))
+                    all_labels = np.concatenate((all_labels, labels.detach().numpy().ravel()))
+
+            tr_loss.append(running_loss/len(train_ds))
+            running_dsc = my_dice(all_preds, all_labels)
+            acc_log.append(running_dsc)
+
+        co,a,_,_  = self.torch_dbm_model.weight.shape
+
+        with torch.no_grad():
+            new_weight = (
+                self.torch_img_model.weight
+                .permute(0,2,3,1)
+                .reshape(co,a,1,1)
+            )
+            
+            self.torch_dbm_model.weight.copy_(new_weight)
+            self.torch_dbm_model.bias.copy_(self.torch_img_model.bias.reshape(self.torch_dbm_model.bias.shape))
+        self.torch_img_model.cpu()
+        self.torch_img_dec.cpu()
+        self.torch_img_model.eval()
+        self.torch_img_model.weight.requires_grad = False
+        self.torch_img_model.bias.requires_grad = False
+
+        fig, axs = plt.subplots(1,1)
+        axs.plot(tr_loss)
+        ax_acc = axs.twinx()
+        axs.set_ylabel("loss")
+        ax_acc.plot(acc_log, c='orange')
+        ax_acc.set_ylabel("dsc", color="orange")
+
+        plt.show()
+
+        # print(f"i f dice: {i_dsc:.3f} x {running_dsc:.3f}")
 
 
     def finish(self, event):
         print("FINISH")
         print("\nCollected points:\n")
 
-        kernel_labels = []
         for i, p in enumerate(self.selected_points, start=1):
             print(
-                f"{i}: x={p.x:.5f}, "
-                f"y={p.y:.5f}, "
-                f"label='{p.label}'"
+                f"{i}: x={p[0]:.5f}, "
+                f"y={p[1]:.5f}, "
+                f"label='{p[2]}'"
             )
-            kernel_labels.append(int(p.label))
         
-        self.run_pipeline(kernel_labels)
+        self.run_pipeline()
 
 
-    def run_pipeline(self, kernel_labels):
+    def run_pipeline(self):
 
         self.torch_img_model.cuda()
 
@@ -671,44 +955,29 @@ class PointExplorer:
         for i, sample  in enumerate(zip(self.allimgs, self.all_limgs, self.gt_imgs)):
             with torch.no_grad():
                 img_raw, img, gt_img = sample
-                img_t = torch.tensor(img).unsqueeze(0).permute(0,3,1,2).cuda().double()
+                img_t = torch.tensor(img).unsqueeze(0).permute(0,3,1,2).cuda().float()
                 res = self.torch_img_model(img_t)
                 res[res<=0]=0 # relu
 
                 res = maybe_resize(res, img_t.shape)
 
-                # print(torch.amax(res, dim=(2,3)), res.shape)
+                sal_l1 = self.torch_img_dec(res)
 
-                sal = self.torch_img_dec(res.float())[0,0]
-                sal[sal<0]=0 #relu
-                smin = sal.min()
-                smax = sal.max()
-                # s1   = sal[120,120]
-                # s2   = sal[150,70]
-                s1=0
-                s2=0
-                sal = sal.detach().cpu().numpy()
-                thold = threshold_otsu(sal)
-                mask = sal>thold
-                sal[mask==False] = 0.0
-                sal[mask] = 1.0
+                sal_l1 = torch.nn.functional.softmax(sal_l1, dim=1)
+                sal_l1 = sal_l1.argmax(axis=1)[0]
+                sal_l1 = sal_l1.detach().cpu().numpy()
 
-                #decode
-                # sal = self.decode_by_ldecoder(res, img.shape[0:2],torch.tensor(kernel_labels).cuda())
+                dice = my_dice(sal_l1,gt_img)
 
-                dice = my_dice(sal,gt_img)
 
                 mean_dice += dice/Nims
 
                 if self.dataset == "schisto":
-                    filter_component_by_area(sal, area_range=[1000,9000])
-                    dice = my_dice(sal,gt_img)
+                    filter_component_by_area(sal_l1, area_range=[1000,9000])
+                    dice = my_dice(sal_l1,gt_img)
 
                     mean_fdice += dice/Nims
 
-        #         print(sal.shape, gt_img.shape, dice)
-
-        #         break
 
         fig2, axs2 = plt.subplots(1, o_size + 3)
 
@@ -717,47 +986,42 @@ class PointExplorer:
             m = res[0,i].detach().cpu().numpy().max()
             a1 = res[0,i].detach().cpu().numpy()[0,0]#[120,120]
             a2 = res[0,i].detach().cpu().numpy()[0,0]#[150,70]
-            print(res.shape)
             axs2[i+1].set_title(f"act{i} {m:.2f} {a1:.2f} {a2:.2f}")
         
-        axs2[-2].imshow(sal, cmap="gray")
+        axs2[-2].imshow(sal_l1, cmap="gray")
         axs2[-1].imshow(gt_img, cmap="gray")
         axs2[0].imshow(img_raw)
 
         axs2[0].set_title("Img")
         # axs2[-2].set_title("Pred.")
-        axs2[-2].set_title(f"pred {smin:.2f} {smax:.2f} {s1:.2f} {s2:.2f}")
+        axs2[-2].set_title(f"pred")
         axs2[-1].set_title("GT")
 
         plt.show()
 
-        print(f"MEAN DICE IS {mean_dice:.3f}  {mean_fdice:.3f}")
+        print(f"MEAN DICE IS {mean_dice:.3f} {mean_fdice:.3f}")
 
 
-        # last_folder_i = 1
-        # exp_name = f"exp_interact/{self.dataset}/"
-        # if os.path.exists(exp_name):
-        #     ifolder = os.listdir(exp_name)
-        #     if len(ifolder)>0:
-        #         last_folder_i = int(ifolder[-1]) +1
+    def plot_l2(self,event):
 
-        # os.makedirs(f"{exp_name}/{last_folder_i}/markers")
+        folder = f"s_patches/{self.dataset}/s_{self.split}/n_{self.n_svox}/k_{self.k_size}/"
 
-        # f = open(f"{exp_name}/{last_folder_i}/dice.txt", "w")
-        # line = f"MEAN DICE IS {mean_dice:.3f}  {mean_fdice:.3f}\n"
-        # f.writelines([line])
+        if os.path.exists(folder):
+            patches_l2 = np.load(f"{folder}/not_norm_patches_l2.npy")            
+            r_patches2 = torch.tensor(patches_l2.reshape(self.Npatches, 5, 5, self.c_size)).permute(0,3,1,2)
+            act2 = self.torch_img_model(r_patches2.float())
+            act2[act2<0] = 0
+            act2 = act2.detach().numpy().reshape(self.Npatches,-1)
+            print("computing tsne for second layer", act2.shape)
+            x_embedded_l2 = TSNE(n_components=2, learning_rate='auto',init='random', random_state=42).fit_transform(act2)
+            print("done")
 
-        # for i in range(len(self.markers)):
-        #     coords = [self.markers[i][1]]
-        #     mname   = self.markers[i][0]
-        #     mlabel  = [kernel_labels[i]]
-        #     print("mname", "coords", "mlabel", mname, coords, mlabel)
-        #     path = f"{exp_name}/{last_folder_i}/markers/{mname}-seeds.txt"
-        #     save_marker(coords, mlabel, path, self.all_limgs[0].shape)
-        
+            fig3, axs3 = plt.subplots(1,1, figsize=(4,4))
+            axs3.scatter(x_embedded_l2[:,0],x_embedded_l2[:,1], c=self.labels, cmap='tab10', alpha=1.0, s=1, vmin=1, vmax=10)
+            plt.show()
 
 
 if __name__ == "__main__":
 
-    explorer = PointExplorer(dataset="fish", k_size=3, n_svox=25, split=1, use_patch=False, mark_norm=False)
+    explorer = PointExplorer(dataset="fish", k_size=3, n_svox=25, split=1, use_patch=False, mark_norm=False, tune_bias=True)
     plt.show(block=True)

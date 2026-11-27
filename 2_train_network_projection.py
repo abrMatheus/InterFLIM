@@ -45,13 +45,7 @@ kde_bandwidth=0.01
 
 metric="euclidean_distance"
 
-# datasets = ['plants','schisto','fish', 'gbm2d', 'mass_building']
-
-datasets = [ 'plants','schisto','refuge', 'fish', 'gbm2d', 'mass_building']
-
-# datasets = ["brats2d"]
-
-# datasets = ['refuge', 'refuge_rgb', 'refuge_new_match', 'refuge_new_match_rgb', 'refuge_std']
+datasets = [ 'plants','schisto','refuge', 'fish', 'gbm2d']
 
 for split in [1,2,3]:#,2,3]:
     for n_svox in [25]:#,50]:

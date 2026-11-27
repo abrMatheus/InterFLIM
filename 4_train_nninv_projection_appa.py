@@ -73,7 +73,7 @@ split = 1
 
 metric="euclidean_distance"
 
-datasets = ['plants','schisto','fish', 'refuge', 'gbm2d', 'mass_building']
+datasets = ['plants','schisto','fish', 'refuge', 'gbm2d']
 
 
 alpha=1.0
